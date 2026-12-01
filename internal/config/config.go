@@ -36,6 +36,10 @@ type Config struct {
 	SMTPPassword                       string
 	SMTPPoolSize                       int
 	SMTPFrom                           string
+	CampaignTransport                  string
+	KumoInjectURL                      string
+	KumoInjectToken                    string
+	KumoMaxConcurrency                 int
 	BounceDomain                       string
 	StalwartManagementURL              string
 	StalwartAdminUsername              string
@@ -260,6 +264,10 @@ func load(lookup func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	kumoMaxConcurrency, err := getenvInt(lookup, "KUMOMTA_MAX_CONCURRENCY", 10)
+	if err != nil {
+		return Config{}, err
+	}
 
 	superAdminEmails := splitCSV(getenv(lookup, "SUPER_ADMIN_EMAILS", ""))
 	webhookSecret := getenv(lookup, "WEBHOOK_SECRET", "")
@@ -288,6 +296,10 @@ func load(lookup func(string) string) (Config, error) {
 		SMTPPassword:                       getenv(lookup, "SMTP_PASSWORD", ""),
 		SMTPPoolSize:                       smtpPoolSize,
 		SMTPFrom:                           getenv(lookup, "SMTP_FROM", "newsletter@example.com"),
+		CampaignTransport:                  strings.ToLower(strings.TrimSpace(getenv(lookup, "CAMPAIGN_TRANSPORT", "stalwart"))),
+		KumoInjectURL:                      strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_URL", "")),
+		KumoInjectToken:                    strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_TOKEN", "")),
+		KumoMaxConcurrency:                 kumoMaxConcurrency,
 		BounceDomain:                       strings.ToLower(getenv(lookup, "BOUNCE_DOMAIN", "bounces.sendwise.test")),
 		StalwartManagementURL:              strings.TrimRight(getenv(lookup, "STALWART_MANAGEMENT_URL", "http://127.0.0.1:8081"), "/"),
 		StalwartAdminUsername:              getenv(lookup, "STALWART_ADMIN_USERNAME", ""),
@@ -351,6 +363,25 @@ func load(lookup func(string) string) (Config, error) {
 	case "auto", "smtp", "log":
 	default:
 		return cfg, fmt.Errorf("MAIL_PROVIDER must be auto, smtp, or log, got %q", cfg.MailProvider)
+	}
+
+	switch cfg.CampaignTransport {
+	case "stalwart":
+	case "kumomta":
+		if err := validateKumoInjectURL(cfg.KumoInjectURL); err != nil {
+			return cfg, err
+		}
+		if len(cfg.KumoInjectToken) < 32 {
+			return cfg, fmt.Errorf("KUMOMTA_INJECT_TOKEN must contain at least 32 characters when CAMPAIGN_TRANSPORT=kumomta")
+		}
+		if secureEnv && !strings.HasPrefix(strings.ToLower(cfg.KumoInjectURL), "https://") {
+			return cfg, fmt.Errorf("KUMOMTA_INJECT_URL must use HTTPS when CAMPAIGN_TRANSPORT=kumomta in staging or production")
+		}
+	default:
+		return cfg, fmt.Errorf("CAMPAIGN_TRANSPORT must be stalwart or kumomta")
+	}
+	if cfg.KumoMaxConcurrency < 1 || cfg.KumoMaxConcurrency > 100 {
+		return cfg, fmt.Errorf("KUMOMTA_MAX_CONCURRENCY must be between 1 and 100")
 	}
 
 	if cfg.JWTSecret == "" {
@@ -519,6 +550,15 @@ func validateStalwartManagementURL(raw string) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
 		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("STALWART_MANAGEMENT_URL must be an HTTP(S) URL without credentials, query, or fragment")
+	}
+	return nil
+}
+
+func validateKumoInjectURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Path != "/api/inject/v1" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("KUMOMTA_INJECT_URL must be an HTTP(S) URL ending in /api/inject/v1, without credentials, query, or fragment")
 	}
 	return nil
 }

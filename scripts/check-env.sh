@@ -84,6 +84,7 @@ validate_positive_integer() {
   }
 }
 for name in \
+  KUMOMTA_MAX_CONCURRENCY \
   TRANSACTIONAL_MAX_RETRY_HOURS \
   TRANSACTIONAL_REQUESTS_PER_SECOND \
   TRANSACTIONAL_DAILY_LIMIT \
@@ -95,6 +96,43 @@ for name in \
   TRANSACTIONAL_MINIMUM_SAMPLE_SIZE; do
   validate_positive_integer "$name"
 done
+campaign_transport="${CAMPAIGN_TRANSPORT:-stalwart}"
+case "$campaign_transport" in
+  stalwart) ;;
+  kumomta)
+    [ -n "${KUMOMTA_INJECT_URL:-}" ] || {
+      echo "KUMOMTA_INJECT_URL is required when CAMPAIGN_TRANSPORT=kumomta" >&2
+      exit 1
+    }
+    [ -n "${KUMOMTA_INJECT_TOKEN:-}" ] || {
+      echo "KUMOMTA_INJECT_TOKEN is required when CAMPAIGN_TRANSPORT=kumomta" >&2
+      exit 1
+    }
+    [ "${#KUMOMTA_INJECT_TOKEN}" -ge 32 ] || {
+      echo "KUMOMTA_INJECT_TOKEN must contain at least 32 characters" >&2
+      exit 1
+    }
+    [[ "$KUMOMTA_INJECT_URL" =~ ^https?://[^/@?#]+/api/inject/v1$ ]] || {
+      echo "KUMOMTA_INJECT_URL must be an HTTP(S) URL ending in /api/inject/v1" >&2
+      exit 1
+    }
+    if [ "$ENV_NAME" = "production" ] || [ "$ENV_NAME" = "staging" ]; then
+      [[ "$KUMOMTA_INJECT_URL" =~ ^https:// ]] || {
+        echo "KUMOMTA_INJECT_URL must use HTTPS in staging or production" >&2
+        exit 1
+      }
+    fi
+    ;;
+  *)
+    echo "CAMPAIGN_TRANSPORT must be stalwart or kumomta" >&2
+    exit 1
+    ;;
+esac
+if [ -n "${KUMOMTA_MAX_CONCURRENCY:-}" ] &&
+  { [ "$KUMOMTA_MAX_CONCURRENCY" -lt 1 ] || [ "$KUMOMTA_MAX_CONCURRENCY" -gt 100 ]; }; then
+  echo "KUMOMTA_MAX_CONCURRENCY must be between 1 and 100" >&2
+  exit 1
+fi
 if [ -n "${TRANSACTIONAL_MAX_RETRY_HOURS:-}" ] &&
   [ "$TRANSACTIONAL_MAX_RETRY_HOURS" -gt 168 ]; then
   echo "TRANSACTIONAL_MAX_RETRY_HOURS must not exceed 168" >&2

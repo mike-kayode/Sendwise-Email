@@ -233,6 +233,8 @@ services:
     build:
       context: .
       target: worker
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       APP_ENV: ${APP_ENV:-development}
       HTTP_ADDR: ${HTTP_ADDR:-:8080}
@@ -254,6 +256,10 @@ services:
       SMTP_USERNAME: ${SMTP_USERNAME:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-newsletter@example.com}
+      CAMPAIGN_TRANSPORT: ${CAMPAIGN_TRANSPORT:-stalwart}
+      KUMOMTA_INJECT_URL: ${KUMOMTA_INJECT_URL:-}
+      KUMOMTA_INJECT_TOKEN: ${KUMOMTA_INJECT_TOKEN:-}
+      KUMOMTA_MAX_CONCURRENCY: ${KUMOMTA_MAX_CONCURRENCY:-10}
       STALWART_MANAGEMENT_URL: ${STALWART_MANAGEMENT_URL:-http://stalwart:8080}
       STALWART_ADMIN_USERNAME: ${STALWART_ADMIN_USERNAME:-}
       STALWART_ADMIN_PASSWORD: ${STALWART_ADMIN_PASSWORD:-}

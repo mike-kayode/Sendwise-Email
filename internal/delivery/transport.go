@@ -8,19 +8,21 @@ import (
 )
 
 type Message struct {
-	ID           string
-	WorkspaceID  string
-	CampaignID   string
-	From         string
-	EnvelopeFrom string
-	To           string
-	Subject      string
-	HTML         string
-	Text         string
-	Headers      map[string]string
-	Attachments  []Attachment
-	DKIM         *DKIMConfig
-	RequestDSN   bool
+	ID            string
+	WorkspaceID   string
+	CampaignID    string
+	RecipientID   string
+	DeliveryJobID string
+	From          string
+	EnvelopeFrom  string
+	To            string
+	Subject       string
+	HTML          string
+	Text          string
+	Headers       map[string]string
+	Attachments   []Attachment
+	DKIM          *DKIMConfig
+	RequestDSN    bool
 }
 
 type Attachment struct {
@@ -53,6 +55,18 @@ func (e *PermanentError) Unwrap() error {
 	return e.Err
 }
 
+type TerminalError struct {
+	Err error
+}
+
+func (e *TerminalError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *TerminalError) Unwrap() error {
+	return e.Err
+}
+
 // ProviderError describes a delivery-provider failure with enough detail for
 // the router to decide whether to fail over or stop.
 type ProviderError struct {
@@ -75,4 +89,9 @@ func (e *ProviderError) Error() string {
 func IsPermanent(err error) bool {
 	var permanent *PermanentError
 	return errors.As(err, &permanent)
+}
+
+func IsTerminal(err error) bool {
+	var terminal *TerminalError
+	return errors.As(err, &terminal)
 }

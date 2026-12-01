@@ -39,6 +39,41 @@ func TestLoadDevelopmentDefaults(t *testing.T) {
 	if cfg.ContactNotifyEmail != "" {
 		t.Fatalf("ContactNotifyEmail = %q, want disabled by default", cfg.ContactNotifyEmail)
 	}
+	if cfg.CampaignTransport != "stalwart" || cfg.KumoMaxConcurrency != 10 {
+		t.Fatalf("campaign transport defaults = %q / %d", cfg.CampaignTransport, cfg.KumoMaxConcurrency)
+	}
+}
+
+func TestLoadKumoTransportConfiguration(t *testing.T) {
+	cfg, err := load(configLookup(map[string]string{
+		"CAMPAIGN_TRANSPORT":      "kumomta",
+		"KUMOMTA_INJECT_URL":      "http://host.docker.internal:8000/api/inject/v1",
+		"KUMOMTA_INJECT_TOKEN":    "injection-secret-with-at-least-32-characters",
+		"KUMOMTA_MAX_CONCURRENCY": "6",
+	}))
+	if err != nil {
+		t.Fatalf("load KumoMTA configuration: %v", err)
+	}
+	if cfg.CampaignTransport != "kumomta" || cfg.KumoInjectToken != "injection-secret-with-at-least-32-characters" || cfg.KumoMaxConcurrency != 6 {
+		t.Fatalf("KumoMTA configuration = %+v", cfg)
+	}
+}
+
+func TestLoadRejectsIncompleteKumoTransportConfiguration(t *testing.T) {
+	tests := []map[string]string{
+		{"CAMPAIGN_TRANSPORT": "unknown"},
+		{"CAMPAIGN_TRANSPORT": "kumomta"},
+		{
+			"CAMPAIGN_TRANSPORT":   "kumomta",
+			"KUMOMTA_INJECT_URL":   "http://host.docker.internal:8000/not-inject",
+			"KUMOMTA_INJECT_TOKEN": "secret",
+		},
+	}
+	for _, values := range tests {
+		if _, err := load(configLookup(values)); err == nil {
+			t.Fatalf("load accepted invalid campaign transport configuration: %+v", values)
+		}
+	}
 }
 
 func TestLoadContactNotificationAddress(t *testing.T) {

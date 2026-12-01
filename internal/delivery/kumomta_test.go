@@ -1,0 +1,250 @@
+package delivery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type memoryKumoLedger struct {
+	mu     sync.Mutex
+	hashes map[string]string
+	states map[string]string
+}
+
+func newMemoryKumoLedger() *memoryKumoLedger {
+	return &memoryKumoLedger{hashes: make(map[string]string), states: make(map[string]string)}
+}
+
+func (l *memoryKumoLedger) Reserve(_ context.Context, jobID, hash string) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if priorHash, ok := l.hashes[jobID]; ok {
+		if priorHash != hash {
+			return false, errors.New("payload changed")
+		}
+		if l.states[jobID] != "retryable" {
+			return false, nil
+		}
+		l.states[jobID] = "in_flight"
+		return true, nil
+	}
+	l.hashes[jobID] = hash
+	l.states[jobID] = "in_flight"
+	return true, nil
+}
+
+func (l *memoryKumoLedger) SetState(_ context.Context, jobID, state string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.states[jobID]; !ok {
+		return errors.New("reservation not found")
+	}
+	l.states[jobID] = state
+	return nil
+}
+
+func TestKumoTransportInjectsPerRecipientEnvelopeAndMetadata(t *testing.T) {
+	const secret = "test-injection-token"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/inject/v1" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		username, password, ok := r.BasicAuth()
+		if !ok || username != "sendwise" || password != secret {
+			t.Errorf("unexpected Basic authentication")
+		}
+		var payload struct {
+			EnvelopeSender string `json:"envelope_sender"`
+			Content        string `json:"content"`
+			Recipients     []struct {
+				Email    string            `json:"email"`
+				Metadata map[string]string `json:"metadata"`
+			} `json:"recipients"`
+			TemplateDialect string `json:"template_dialect"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode injection request: %v", err)
+			return
+		}
+		if payload.EnvelopeSender != "bounces+token@bounces.example.test" {
+			t.Errorf("envelope sender = %q", payload.EnvelopeSender)
+		}
+		if len(payload.Recipients) != 1 || payload.Recipients[0].Email != "one@example.test" {
+			t.Errorf("recipients = %+v", payload.Recipients)
+		}
+		wantMetadata := map[string]string{
+			"campaign_id": "campaign-1", "recipient_id": "recipient-1", "delivery_job_id": "job-1",
+		}
+		if len(payload.Recipients) == 1 && !mapsEqual(payload.Recipients[0].Metadata, wantMetadata) {
+			t.Errorf("metadata = %+v, want %+v", payload.Recipients[0].Metadata, wantMetadata)
+		}
+		if payload.TemplateDialect != "Static" || strings.Contains(payload.Content, "\r\nTo:") {
+			t.Errorf("KumoMTA content retained To header or omitted Static dialect")
+		}
+		if !strings.Contains(payload.Content, "List-Unsubscribe: <https://example.test/unsubscribe>") {
+			t.Errorf("unsubscribe header missing from content")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"success_count":1,"fail_count":0,"failed_recipients":[],"errors":[]}`)
+	}))
+	defer server.Close()
+
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", secret, 2, newMemoryKumoLedger())
+	result, err := transport.Send(context.Background(), Message{
+		ID:            "message-1",
+		CampaignID:    "campaign-1",
+		RecipientID:   "recipient-1",
+		DeliveryJobID: "job-1",
+		From:          "News <news@example.test>",
+		EnvelopeFrom:  "bounces+token@bounces.example.test",
+		To:            "one@example.test",
+		Subject:       "Hello",
+		HTML:          "<p>Body</p>",
+		Text:          "Body",
+		Headers: map[string]string{
+			"List-Unsubscribe": "<https://example.test/unsubscribe>",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if result == nil || !result.Accepted || result.MessageID != "kumo:job-1" {
+		t.Fatalf("Send() result = %+v", result)
+	}
+}
+
+func TestKumoTransportDoesNotResubmitAmbiguousJob(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		http.Error(w, "uncertain", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger())
+	message := validKumoMessage()
+	first, err := transport.Send(context.Background(), message)
+	if err != nil || first == nil || !first.Accepted {
+		t.Fatalf("first Send() = (%+v, %v)", first, err)
+	}
+	second, err := transport.Send(context.Background(), message)
+	if err != nil || second == nil || !second.Accepted {
+		t.Fatalf("second Send() = (%+v, %v)", second, err)
+	}
+	if requests != 1 {
+		t.Fatalf("HTTP requests = %d, want 1", requests)
+	}
+}
+
+func TestKumoTransportRetriesExplicitRateLimitOnlyAfterLedgerRelease(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if requests == 1 {
+			http.Error(w, "busy", http.StatusTooManyRequests)
+			return
+		}
+		_, _ = io.WriteString(w, `{"success_count":1,"fail_count":0}`)
+	}))
+	defer server.Close()
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger())
+
+	if _, err := transport.Send(context.Background(), validKumoMessage()); err == nil {
+		t.Fatal("expected 429 to be retryable")
+	} else {
+		var providerErr *ProviderError
+		if !errors.As(err, &providerErr) || !providerErr.Temporary {
+			t.Fatalf("429 error = %T %v, want temporary ProviderError", err, err)
+		}
+	}
+	if _, err := transport.Send(context.Background(), validKumoMessage()); err != nil {
+		t.Fatalf("retry Send() error = %v", err)
+	}
+	if requests != 2 {
+		t.Fatalf("HTTP requests = %d, want 2", requests)
+	}
+}
+
+func TestKumoTransportMarksDefiniteClientRejectionTerminal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "invalid", http.StatusBadRequest)
+	}))
+	defer server.Close()
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger())
+
+	_, err := transport.Send(context.Background(), validKumoMessage())
+	if !IsTerminal(err) {
+		t.Fatalf("Send() error = %T %v, want terminal", err, err)
+	}
+}
+
+func TestKumoTransportBoundsConcurrentInjection(t *testing.T) {
+	var active, maxActive atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		current := active.Add(1)
+		for {
+			previous := maxActive.Load()
+			if current <= previous || maxActive.CompareAndSwap(previous, current) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		active.Add(-1)
+		_, _ = io.WriteString(w, `{"success_count":1,"fail_count":0}`)
+	}))
+	defer server.Close()
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 2, newMemoryKumoLedger())
+
+	var wait sync.WaitGroup
+	for index := range 8 {
+		wait.Add(1)
+		go func(index int) {
+			defer wait.Done()
+			message := validKumoMessage()
+			message.DeliveryJobID = fmt.Sprintf("job-%d", index)
+			if _, err := transport.Send(context.Background(), message); err != nil {
+				t.Errorf("Send(%d) error = %v", index, err)
+			}
+		}(index)
+	}
+	wait.Wait()
+	if got := maxActive.Load(); got > 2 {
+		t.Fatalf("maximum concurrent requests = %d, want at most 2", got)
+	}
+}
+
+func validKumoMessage() Message {
+	return Message{
+		ID:            "message-1",
+		CampaignID:    "campaign-1",
+		RecipientID:   "recipient-1",
+		DeliveryJobID: "job-1",
+		From:          "news@example.test",
+		EnvelopeFrom:  "bounces+token@bounces.example.test",
+		To:            "one@example.test",
+		Subject:       "Hello",
+		Text:          "Body",
+	}
+}
+
+func mapsEqual(left, right map[string]string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for key, value := range right {
+		if left[key] != value {
+			return false
+		}
+	}
+	return true
+}

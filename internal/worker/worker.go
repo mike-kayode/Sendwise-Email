@@ -197,6 +197,7 @@ type jobRow struct {
 	ID                  string
 	OrganizationID      string
 	CampaignID          string
+	RecipientID         string
 	ContactID           string
 	MessageID           string
 	Status              string
@@ -596,15 +597,17 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 	}
 
 	message := delivery.Message{
-		ID:          row.MessageID,
-		WorkspaceID: row.OrganizationID,
-		CampaignID:  row.CampaignID,
-		From:        sender,
-		To:          row.Email,
-		Subject:     row.Subject,
-		HTML:        htmlBody,
-		Text:        textBody,
-		Headers:     headers,
+		ID:            row.MessageID,
+		WorkspaceID:   row.OrganizationID,
+		CampaignID:    row.CampaignID,
+		RecipientID:   row.RecipientID,
+		DeliveryJobID: row.ID,
+		From:          sender,
+		To:            row.Email,
+		Subject:       row.Subject,
+		HTML:          htmlBody,
+		Text:          textBody,
+		Headers:       headers,
 	}
 	verpClaims := delivery.VERPClaims{
 		WorkspaceID: row.OrganizationID,
@@ -681,7 +684,7 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 	}
 	attemptNum := row.Attempts + 1
 	w.recordJourneyEvent(ctx, row, "smtp_attempt", "sendwise",
-		"SMTP delivery attempt started", nil, &attemptNum, nil)
+		"campaign delivery attempt started", nil, &attemptNum, nil)
 	result, err := w.transport.Send(ctx, message)
 	if err != nil {
 		if delivery.IsInfrastructureError(err) {
@@ -721,7 +724,7 @@ func (w *Worker) ensureRecipientTracking(ctx context.Context, row *jobRow) (stri
 		FROM campaign_recipients r
 		JOIN delivery_jobs dj
 		  ON dj.campaign_id = r.campaign_id AND dj.contact_id = r.contact_id
-		WHERE dj.id = $1
+		WHERE dj.id = $1::uuid
 		ON CONFLICT (campaign_id, contact_id) DO UPDATE
 		SET delivery_job_id = EXCLUDED.delivery_job_id,
 		    email = EXCLUDED.email,
@@ -737,7 +740,8 @@ func (w *Worker) ensureRecipientTracking(ctx context.Context, row *jobRow) (stri
 func (w *Worker) loadJob(ctx context.Context, jobID string) (*jobRow, error) {
 	var row jobRow
 	err := w.pool.QueryRow(ctx, `
-		SELECT dj.id, dj.organization_id, dj.campaign_id, dj.contact_id, dj.message_id,
+		SELECT dj.id, dj.organization_id, dj.campaign_id, COALESCE(cr.id::text, ''),
+		       dj.contact_id, dj.message_id,
 		       dj.status, dj.attempts, dj.max_attempts,
 		       COALESCE(c.email, cr.email, '') AS email,
 		       COALESCE(c.first_name, ''), COALESCE(c.last_name, ''),
@@ -762,9 +766,9 @@ func (w *Worker) loadJob(ctx context.Context, jobID string) (*jobRow, error) {
 		       ON cr.campaign_id = dj.campaign_id AND cr.contact_id = dj.contact_id
 		LEFT JOIN campaign_recipient_tracking crt
 		       ON crt.delivery_job_id = dj.id
-		WHERE dj.id = $1
+		WHERE dj.id = $1::uuid
 	`, jobID).Scan(
-		&row.ID, &row.OrganizationID, &row.CampaignID, &row.ContactID, &row.MessageID,
+		&row.ID, &row.OrganizationID, &row.CampaignID, &row.RecipientID, &row.ContactID, &row.MessageID,
 		&row.Status, &row.Attempts, &row.MaxAttempts,
 		&row.Email, &row.FirstName, &row.LastName,
 		&row.ContactStatus, &row.CustomFields,
@@ -929,6 +933,9 @@ func (w *Worker) recordSubmissionTracking(ctx context.Context, row *jobRow, tran
 }
 
 func (w *Worker) handleSendFailure(ctx context.Context, row *jobRow, sendErr error) (time.Duration, error) {
+	if delivery.IsTerminal(sendErr) {
+		return 0, w.failJob(ctx, row, sendErr)
+	}
 	attempts := row.Attempts + 1
 	smtpCode := delivery.ExtractSMTPCode(sendErr)
 	bounceType, permanent := delivery.ClassifyBounce(sendErr, smtpCode)

@@ -16,14 +16,13 @@ func (p CampaignRouter) Send(ctx context.Context, message Message) (*Result, err
 	return p.Router.Send(ctx, CampaignDelivery, message.WorkspaceID, fromDomain, message)
 }
 
-// NewCampaignRouter builds the campaign send path. Campaign delivery is
-// Stalwart-only: no other provider is registered, so a campaign message can
-// never leave through the platform transactional fallback.
-func NewCampaignRouter(stalwart Provider, logger *slog.Logger) Provider {
+// NewCampaignRouter builds a campaign-only path. The selected transport cannot
+// fall back through the platform transactional delivery path.
+func NewCampaignRouter(campaignProvider Provider, logger *slog.Logger) Provider {
 	router := &Router{
 		Resolver: RoutingResolver{},
 		Providers: map[string]Provider{
-			ProviderStalwart: stalwart,
+			ProviderStalwart: campaignProvider,
 		},
 		Logger: logger,
 	}

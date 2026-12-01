@@ -3,8 +3,9 @@
 > **Status note (2026-11-17):** This page describes source-verified behavior. Worker and campaign integration tests use isolated PostgreSQL schemas; API integration tests require a dedicated test database. Stalwart production configuration and live SMTP delivery still require separate verification. No production system was changed for the deferred-job recovery work.
 
 ## Transport architecture
-The platform owns campaign orchestration and delivery scheduling. Stalwart SMTP is the initial
-transport, accessed through the Go `delivery.Transport` interface:
+The platform owns campaign orchestration and delivery scheduling. Campaign delivery uses the Go
+`delivery.Transport` interface and defaults to Stalwart SMTP. `CAMPAIGN_TRANSPORT=kumomta`
+selects KumoMTA's HTTP injection API without changing the platform's separate transactional path:
 
 ```go
 type Transport interface {
@@ -12,9 +13,42 @@ type Transport interface {
 }
 ```
 
-The Stalwart adapter submits messages over authenticated SMTP (STARTTLS). DKIM signing is
-delegated to Stalwart. The transport is replaceable — a custom Go SMTP engine can implement the
-same interface without changing campaigns, contacts, automation, or frontend.
+The Stalwart adapter submits messages over authenticated SMTP (STARTTLS), with DKIM signing
+delegated to Stalwart. KumoMTA receives the complete RFC822 message through `POST
+/api/inject/v1`; the worker supplies the per-recipient VERP envelope sender, unsubscribe headers,
+and per-recipient `campaign_id`, `recipient_id`, and `delivery_job_id` metadata. KumoMTA signs
+DKIM. The worker keeps warm-up, quotas, per-domain rate/concurrency limits, and the delivery gate
+in front of either selected transport.
+
+Configure KumoMTA only after its listener is deployed:
+
+```dotenv
+CAMPAIGN_TRANSPORT=kumomta
+KUMOMTA_INJECT_URL=https://host.docker.internal:8000/api/inject/v1
+KUMOMTA_INJECT_TOKEN=
+KUMOMTA_MAX_CONCURRENCY=10
+```
+
+In staging and production the URL must use HTTPS. The token is sent as HTTP Basic credentials and
+is not included in application logs. Set the token in the deployment secret store, not source
+control; it must contain at least 32 characters (for example, generate one with
+`openssl rand -hex 32`).
+The KumoMTA API takes one envelope sender per injection request. Since Sendwise creates a distinct
+signed VERP return path and personalized MIME body per recipient, the worker injects one recipient
+per request and bounds concurrent requests with `KUMOMTA_MAX_CONCURRENCY`; it does not combine
+different recipients into one KumoMTA request.
+
+The worker persists a submission reservation before making the HTTP request. Explicit 429
+responses are safe to retry; definite client-side rejection fails the job. A lost response after
+the request was written is treated as accepted and is not resubmitted, preventing duplicate mail.
+This is at-most-once protection, not exactly-once delivery: if KumoMTA's response is lost, the
+delivery journey may remain submitted until a webhook event or the stuck-message alert identifies
+it for reconciliation. KumoMTA's documented injection API does not expose a server idempotency key.
+
+KumoMTA payload fields follow the official [HTTP injection API](https://docs.kumomta.com/reference/http/kumod/api_inject_v1_post/)
+and [Recipient schema](https://docs.kumomta.com/reference/http/kumod/schemas/Recipient/). HTTP
+Basic auth is validated by the policy's `http_server_validate_auth_basic` hook
+([official reference](https://docs.kumomta.com/reference/events/http_server_validate_auth_basic/)).
 
 ## Current implementation status
 The delivery worker and PostgreSQL-backed recovery path are covered by repository tests. Live SMTP delivery and production Stalwart configuration are not verified by those tests.
