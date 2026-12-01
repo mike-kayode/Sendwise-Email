@@ -103,6 +103,46 @@ func TestStoreRecordDeduplicatesAndEnforcesJourneyOrder(t *testing.T) {
 	}
 }
 
+func TestKumoAcceptedJobsAreNotReconciledAgainstStalwartQueue(t *testing.T) {
+	pool := testutil.NewPostgres(t)
+	ctx := context.Background()
+	orgID, campaignID, _, jobID, recipientID := seedJourneyRecipient(t, ctx, pool)
+	if _, err := pool.Exec(ctx, `
+		UPDATE delivery_jobs
+		SET status = 'submitted'::text, updated_at = now() - interval '1 day'
+		WHERE organization_id = $1::uuid AND id = $2::uuid
+	`, orgID, jobID); err != nil {
+		t.Fatalf("mark delivery job submitted: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE campaign_recipient_tracking
+		SET journey_status = 'submitted_to_mail_server'::text,
+		    journey_last_event_at = now() - interval '1 day',
+		    journey_last_stalwart_event_at = now() - interval '1 day'
+		WHERE organization_id = $1::uuid AND campaign_id = $2::uuid
+		  AND delivery_job_id = $3::uuid AND recipient_id = $4::uuid
+	`, orgID, campaignID, jobID, recipientID); err != nil {
+		t.Fatalf("mark journey submitted: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO kumomta_submission_ledger (delivery_job_id, payload_hash, state)
+		VALUES ($1::uuid, $2::text, 'accepted'::text)
+	`, jobID, "test-payload-hash"); err != nil {
+		t.Fatalf("insert KumoMTA submission ledger: %v", err)
+	}
+
+	reconciler := &Reconciler{pool: pool}
+	candidates, err := reconciler.listCandidates(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatalf("list Stalwart reconciliation candidates: %v", err)
+	}
+	for _, candidate := range candidates {
+		if candidate.jobID == jobID {
+			t.Fatalf("KumoMTA job %s was selected for Stalwart reconciliation", jobID)
+		}
+	}
+}
+
 type fixedQueueReader struct {
 	snapshot QueueSnapshot
 	err      error

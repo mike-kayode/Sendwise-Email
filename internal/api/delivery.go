@@ -85,6 +85,7 @@ type DeliveryHandler struct {
 	replayer          deliveryService
 	publisher         publisher
 	webhookSecret     string
+	kumoWebhookSecret string
 	bounceTokenSecret string
 	bounceDomain      string
 	idempotency       *idempotencyStore
@@ -94,7 +95,10 @@ type publisher interface {
 	Publish(ctx context.Context, subject string, data []byte) error
 }
 
-func NewDeliveryHandler(pool *pgxpool.Pool, tokens *auth.Manager, logger *slog.Logger, replayer deliveryService, publisher publisher, webhookSecret, bounceTokenSecret, bounceDomain string, maxBounceRate, maxComplaintRate float64) *DeliveryHandler {
+func NewDeliveryHandler(pool *pgxpool.Pool, tokens *auth.Manager, logger *slog.Logger, replayer deliveryService, publisher publisher, webhookSecret, kumoWebhookSecret, bounceTokenSecret, bounceDomain string, maxBounceRate, maxComplaintRate float64) *DeliveryHandler {
+	if kumoWebhookSecret == "" {
+		kumoWebhookSecret = webhookSecret
+	}
 	return &DeliveryHandler{
 		pool:              pool,
 		tokens:            tokens,
@@ -104,6 +108,7 @@ func NewDeliveryHandler(pool *pgxpool.Pool, tokens *auth.Manager, logger *slog.L
 		replayer:          replayer,
 		publisher:         publisher,
 		webhookSecret:     webhookSecret,
+		kumoWebhookSecret: kumoWebhookSecret,
 		bounceTokenSecret: bounceTokenSecret,
 		bounceDomain:      bounceDomain,
 		idempotency:       newIdempotencyStore(),

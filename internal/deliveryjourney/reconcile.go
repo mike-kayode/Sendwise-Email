@@ -273,6 +273,12 @@ func (r *Reconciler) BackfillBatch(ctx context.Context, afterJobID string, limit
 		WHERE dj.status IN ('submitted', 'accepted')
 		  AND crt.journey_status IN ('queued', 'processing', 'deferred_by_sendwise',
 		                             'submitted_to_mail_server', 'relaying')
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM kumomta_submission_ledger ksl
+		      WHERE ksl.delivery_job_id = dj.id
+		        AND ksl.state IN ('in_flight', 'accepted')
+		  )
 		  AND ($1::text = '' OR dj.id::text > $1::text)
 		ORDER BY dj.id::text ASC
 		LIMIT $2::integer
@@ -373,6 +379,12 @@ func (r *Reconciler) listCandidates(ctx context.Context, limit int, stuckAfter t
 		 AND v.delivery_job_id = dj.id
 		WHERE dj.status IN ('submitted', 'accepted')
 		  AND crt.journey_status IN ('submitted_to_mail_server', 'relaying')
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM kumomta_submission_ledger ksl
+		      WHERE ksl.delivery_job_id = dj.id
+		        AND ksl.state IN ('in_flight', 'accepted')
+		  )
 		  AND COALESCE(crt.journey_last_stalwart_event_at, crt.accepted_at, dj.updated_at)
 		      <= now() - $1::interval
 		ORDER BY crt.journey_last_reconciled_at NULLS FIRST, crt.updated_at ASC
@@ -504,7 +516,6 @@ func (r *Reconciler) markCandidateReconcileFailure(ctx context.Context, c candid
 func reconciliationSourceID(stage, jobID string, now time.Time) string {
 	return stage + ":" + jobID + ":" + now.UTC().Format(time.RFC3339Nano)
 }
-
 
 type snapshotIndex struct {
 	byReturnPath map[string]map[string]QueueRecipient
@@ -650,10 +661,10 @@ func queueJourneyStage(recipient QueueRecipient) string {
 }
 
 type rawQueueMessage struct {
-	ID         string                     `json:"id"`
-	ReturnPath string                     `json:"returnPath"`
-	NextRetry  string                     `json:"nextRetry"`
-	Flags      rawQueueFlags              `json:"flags"`
+	ID         string                       `json:"id"`
+	ReturnPath string                       `json:"returnPath"`
+	NextRetry  string                       `json:"nextRetry"`
+	Flags      rawQueueFlags                `json:"flags"`
 	Recipients map[string]rawQueueRecipient `json:"recipients"`
 }
 
@@ -662,12 +673,12 @@ type rawQueueFlags struct {
 }
 
 type rawQueueRecipient struct {
-	RetryCount int             `json:"retryCount"`
-	RetryDue   string          `json:"retryDue"`
-	NotifyCount int            `json:"notifyCount"`
-	NotifyDue  string          `json:"notifyDue"`
-	QueueName  string          `json:"queueName"`
-	Status     json.RawMessage `json:"status"`
+	RetryCount  int             `json:"retryCount"`
+	RetryDue    string          `json:"retryDue"`
+	NotifyCount int             `json:"notifyCount"`
+	NotifyDue   string          `json:"notifyDue"`
+	QueueName   string          `json:"queueName"`
+	Status      json.RawMessage `json:"status"`
 }
 
 type queueStatusObject struct {
@@ -785,7 +796,6 @@ func parseQueueTime(value string) (time.Time, error) {
 	return time.Parse(time.RFC3339, value)
 }
 
-
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {
@@ -796,11 +806,11 @@ func firstNonEmpty(values ...string) string {
 }
 
 type jmapQueueReader struct {
-	endpoint  string
-	username  string
-	password  string
-	client    *http.Client
-	limiter   *rate.Limiter
+	endpoint   string
+	username   string
+	password   string
+	client     *http.Client
+	limiter    *rate.Limiter
 	sessionURL string
 }
 
@@ -877,8 +887,8 @@ func (c *jmapQueueReader) Snapshot(ctx context.Context) (QueueSnapshot, error) {
 			return QueueSnapshot{}, fmt.Errorf("get Stalwart queued messages: %w", err)
 		}
 		var getData struct {
-			List []rawQueueMessage `json:"list"`
-			NotFound []string       `json:"notFound"`
+			List     []rawQueueMessage `json:"list"`
+			NotFound []string          `json:"notFound"`
 		}
 		if err := json.Unmarshal(getResult, &getData); err != nil {
 			return QueueSnapshot{}, fmt.Errorf("decode Stalwart queued-message details: %w", err)

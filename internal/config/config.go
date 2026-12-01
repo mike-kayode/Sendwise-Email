@@ -78,6 +78,7 @@ type Config struct {
 	ContactNotifyEmail                 string
 	SuperAdminEmails                   []string
 	WebhookSecret                      string
+	KumoWebhookSecret                  string
 	TransactionalEnabled               bool
 	TransactionalSMTPEnabled           bool
 	TransactionalSMTPHostname          string
@@ -338,6 +339,7 @@ func load(lookup func(string) string) (Config, error) {
 		ContactNotifyEmail:                 strings.TrimSpace(getenv(lookup, "CONTACT_NOTIFY_EMAIL", "")),
 		SuperAdminEmails:                   superAdminEmails,
 		WebhookSecret:                      webhookSecret,
+		KumoWebhookSecret:                  getenv(lookup, "KUMOMTA_WEBHOOK_SECRET", webhookSecret),
 		TransactionalEnabled:               transactionalEnabled,
 		TransactionalSMTPEnabled:           transactionalSMTPEnabled,
 		TransactionalSMTPHostname:          strings.TrimSpace(getenv(lookup, "TRANSACTIONAL_SMTP_HOSTNAME", "")),

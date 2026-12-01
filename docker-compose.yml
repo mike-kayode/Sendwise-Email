@@ -146,6 +146,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:-}
       JWT_ISSUER: ${JWT_ISSUER:-email-platform}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set WEBHOOK_SECRET in .env}
+      KUMOMTA_WEBHOOK_SECRET: ${KUMOMTA_WEBHOOK_SECRET:-}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost}
       API_BASE_URL: ${API_BASE_URL:-http://localhost}
       TRACKING_BASE_URL: ${TRACKING_BASE_URL:-http://localhost}

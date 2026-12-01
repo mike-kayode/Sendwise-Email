@@ -182,6 +182,11 @@ for v in "${required[@]}"; do
   fi
 done
 [ "$missing" -eq 0 ] || exit 1
+if [ -n "${KUMOMTA_WEBHOOK_SECRET:-}" ] &&
+  [ "${#KUMOMTA_WEBHOOK_SECRET}" -lt 32 ]; then
+  echo "KUMOMTA_WEBHOOK_SECRET must contain at least 32 characters when set" >&2
+  exit 1
+fi
 
 # --- Optional delivery journey legacy bounce domains -------------------------
 if [ -n "${DELIVERY_JOURNEY_LEGACY_BOUNCE_DOMAINS:-}" ]; then

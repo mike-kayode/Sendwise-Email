@@ -260,7 +260,8 @@ func validType(eventType string) bool {
 
 func validSource(source string) bool {
 	switch source {
-	case "sendwise", "stalwart", "stalwart_webhook", "dsn", "reconciliation", "backfill", "tracking":
+	case "sendwise", "stalwart", "stalwart_webhook", "kumomta_webhook",
+		"dsn", "reconciliation", "backfill", "tracking":
 		return true
 	default:
 		return false

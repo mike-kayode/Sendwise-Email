@@ -51,7 +51,7 @@ func New(
 		tokens:         tokens,
 		campaigns:      campaignService,
 		apiKeys:        apiKeyService,
-		delivery:       NewDeliveryHandler(pool, tokens, logger, nil, publisher, cfg.WebhookSecret, cfg.JWTSecret, cfg.BounceDomain, cfg.MaxBounceRate, cfg.MaxComplaintRate),
+		delivery:       NewDeliveryHandler(pool, tokens, logger, nil, publisher, cfg.WebhookSecret, cfg.KumoWebhookSecret, cfg.JWTSecret, cfg.BounceDomain, cfg.MaxBounceRate, cfg.MaxComplaintRate),
 		dnsResolver:    newDNSResolver(cfg.DNSResolverAddr, cfg.DNSResolverTimeout),
 		logger:         logger,
 		contactLimiter: kit.NewRateLimiter(5, 3),
@@ -377,6 +377,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/webhooks/complaint", s.delivery.requireWebhookAuth(s.delivery.complaintWebhook))
 	mux.Handle("POST /api/v1/webhooks/stalwart-feedback", s.delivery.requireWebhookSignature(s.delivery.stalwartFeedbackWebhook))
 	mux.HandleFunc("POST /api/v1/webhooks/stalwart-events", s.delivery.stalwartEventsWebhook)
+	mux.HandleFunc("POST /api/v1/webhooks/kumomta-events", s.delivery.kumoEventsWebhook)
 
 	mux.Handle("GET /api/v1/analytics/overview", protect(s.analyticsOverview))
 	mux.Handle("GET /api/v1/analytics/campaigns/{id}", protect(s.campaignReport))

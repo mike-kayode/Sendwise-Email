@@ -50,6 +50,31 @@ and [Recipient schema](https://docs.kumomta.com/reference/http/kumod/schemas/Rec
 Basic auth is validated by the policy's `http_server_validate_auth_basic` hook
 ([official reference](https://docs.kumomta.com/reference/events/http_server_validate_auth_basic/)).
 
+### KumoMTA delivery events
+
+The API accepts signed KumoMTA events at `POST /api/v1/webhooks/kumomta-events`. Use
+`KUMOMTA_WEBHOOK_SECRET` as a separate secret (minimum 32 characters); if it is empty, the API
+falls back to `WEBHOOK_SECRET`. The `X-Webhook-Signature` header uses the existing timestamped
+format `t=<unix-seconds>, v1=<hex-HMAC-SHA256>` over `<timestamp>.<raw-request-body>`. Sign each
+delivery attempt with a fresh timestamp. Requests older/newer than five minutes are rejected;
+duplicate records within the window are harmless because event hashes are idempotent.
+
+The webhook accepts a single documented KumoMTA log record, an array of records (for a batched log
+hook), or an `events` array. The policy must include the recipient's `extra` metadata in the log
+record so that `campaign_id`, `recipient_id`, and `delivery_job_id` correlate exactly. Event mapping:
+`Reception` -> submitted, `TransientFailure`/`Delayed` -> deferred, `Delivery` -> accepted by the
+recipient server, `Bounce`/`AdminBounce`/`OOB` -> bounced, `Expiration` -> expired, and `Feedback`
+-> complained. Event times, recipient MX name, SMTP code, enhanced code, response text, attempt
+count, and the complete log record are retained in the append-only journey timeline. The
+documented KumoMTA [Log Record schema](https://docs.kumomta.com/reference/log_record/) does not
+include a next-retry timestamp; `next_retry_at` is therefore unset for these records rather than
+being estimated. KumoMTA-sourced jobs are excluded from the Stalwart queue reconciler so their
+status is not inferred from absence in Stalwart's queue.
+
+KumoMTA event field names and record types follow the official [Log Record schema](https://docs.kumomta.com/reference/log_record/),
+[durable webhook guide](https://docs.kumomta.com/userguide/operation/webhooks/), and
+[`configure_log_hook`](https://docs.kumomta.com/reference/kumo/configure_log_hook/) reference.
+
 ## Current implementation status
 The delivery worker and PostgreSQL-backed recovery path are covered by repository tests. Live SMTP delivery and production Stalwart configuration are not verified by those tests.
 - The worker records successful Stalwart submission as `submitted`; it does not claim inbox delivery.
