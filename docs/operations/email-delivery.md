@@ -75,6 +75,124 @@ KumoMTA event field names and record types follow the official [Log Record schem
 [durable webhook guide](https://docs.kumomta.com/userguide/operation/webhooks/), and
 [`configure_log_hook`](https://docs.kumomta.com/reference/kumo/configure_log_hook/) reference.
 
+## KumoMTA host-network operations
+
+The KumoMTA bundle is pinned to `ghcr.io/kumocorp/kumomta:2026.09.29-b90d8bc1` and runs with
+host networking on the application host. It binds only an authenticated HTTPS injection/metrics
+listener to the Docker host-gateway address (default `172.17.0.1:8000`); it does not listen for
+SMTP on port 25. Stalwart retains inbound SMTP on 25/465/587. The KumoMTA Compose overlay publishes
+the signed event webhook to the API's loopback-only host port 18080 and moves the egress probe to
+host networking, including when Stalwart itself remains on the Docker bridge.
+Kumo's separate [ESMTP listener and AUTH guide](https://docs.kumomta.com/userguide/configuration/smtplisteners/)
+is intentionally not enabled; injection uses the HTTPS API instead. Its authenticated `/metrics`
+endpoint exposes Prometheus text format per the
+[metrics reference](https://docs.kumomta.com/reference/http/kumod/metrics_get/).
+
+### Configure the outbound addresses
+
+Before enabling KumoMTA, obtain a dedicated, globally-routed IPv6 source address and its prefix
+and route requirements from the hosting provider. Configure that address persistently on `eth0`
+using the host's network manager, then set `KUMOMTA_EGRESS_IPV6_SOURCE` to the exact address
+assigned to the interface. Do not copy a sample/documentation address or assume that a transient
+`ip addr add` survives reboot. The repository cannot verify the provider's IPv6 allocation,
+prefix, route, or reverse-DNS controls.
+
+If IPv4 fallback is enabled, assign/configure its dedicated source address and set
+`KUMOMTA_EGRESS_IPV4_SOURCE`; the Kumo policy limits fallback source selection to four messages per
+minute with a burst of one. `KUMOMTA_IPV4_FALLBACK_ENABLED=false` disables that path. Kumo resolves
+recipient MX records and their addresses: any resolved MX AAAA selects the IPv6-only egress path;
+the IPv4-only path is used only when every resolved MX lacks AAAA. DNS failures fail the routing
+configuration rather than silently selecting the IPv4 path. These behaviors use Kumo's
+[`lookup_mx`](https://docs.kumomta.com/reference/kumo.dns/lookup_mx/),
+[`lookup_addr`](https://docs.kumomta.com/reference/kumo.dns/lookup_addr/), and
+[`ip_lookup_strategy`](https://docs.kumomta.com/reference/kumo/make_egress_path/ip_lookup_strategy/)
+APIs.
+
+The egress probe binds its IPv4 and IPv6 checks to the configured KumoMTA source addresses. Each
+family becomes `blocked` after two failed five-minute checks and recovers after one success; a
+reading older than three intervals is `unknown` and fails open. With
+`CAMPAIGN_TRANSPORT=kumomta`, only a fresh blocked IPv6 reading pauses campaign dispatch. The
+throttled IPv4 fallback remains available for recipients whose MX has no IPv6. Stalwart uses the
+aggregate status and is paused only when both family checks are blocked. The dashboard identifies a
+blocked configured path separately from a disabled gate.
+
+The probe writes directly to the application's PostgreSQL database and is deployed on this same
+host. The separate-send-node procedure below is not currently supported by the egress gate: a probe
+running remotely cannot update the application's status. Do not move KumoMTA to another node and
+resume campaign traffic until authenticated remote health reporting has been implemented and
+verified.
+
+### DNS, DKIM, and cutover
+
+For each sending/envelope domain, publish:
+
+- An AAAA record for the send hostname (for example `send1.<your-domain>`) pointing to the
+  provider-assigned IPv6 source. Publish an A record only if the host has a stable IPv4 source.
+- A matching PTR for the IPv6 address (and IPv4 fallback address, if used), arranged with the
+  hosting provider. Forward and reverse names should be consistent.
+- SPF authorizing the actual KumoMTA source addresses: include `ip6:<assigned-address>` and, only
+  when using the fallback, `ip4:<assigned-address>`. Merge these mechanisms into the existing SPF
+  record; do not publish multiple SPF records.
+- The DKIM TXT record shown in Sendwise's Domains page for the domain's selector and public key.
+  Securely download the corresponding private key as an owner/admin and import it on the host with
+  `scripts/kumomta-import-dkim-key.sh`. The private key remains outside version control.
+- A DMARC record at `_dmarc.<domain>`. Start with a monitored policy appropriate to the domain's
+  current DMARC posture, review aggregate reports, then tighten policy deliberately.
+
+KumoMTA's DKIM setup follows the official
+[DKIM guide](https://docs.kumomta.com/userguide/configuration/dkim/). Its shaping file uses the
+community [traffic-shaping helper format](https://docs.kumomta.com/userguide/trafficshaping/shapingfiles/):
+default delivery is capped at two messages/second and Google, Yahoo, and Outlook at one message per
+second, alongside low connection limits. These are conservative ceilings, not warm-up targets.
+Sendwise's existing warm-up, daily quota, recipient-domain rates, and concurrency controls remain
+authoritative; do not raise them just because KumoMTA is available.
+
+To cut over, configure the addresses, DNS, secrets, TLS certificate, and DKIM keys first. Confirm
+that the KumoMTA container is running, its authenticated metrics target is healthy, and both
+family readings are fresh. Send a low-volume canary from a verified domain and inspect the
+append-only recipient journey for Reception and Delivery events before increasing volume. The
+injection endpoint's `envelope_sender`, `content`, `recipients`, `metadata`, and `template_dialect`
+fields follow the official [HTTP injection API](https://docs.kumomta.com/reference/http/kumod/api_inject_v1_post/)
+and [Recipient schema](https://docs.kumomta.com/reference/http/kumod/schemas/Recipient/); Basic
+authentication follows
+[`http_server_validate_auth_basic`](https://docs.kumomta.com/reference/events/http_server_validate_auth_basic/).
+
+`scripts/deploy.sh` adds the pinned KumoMTA Compose overlay automatically when
+`CAMPAIGN_TRANSPORT=kumomta`. The transport selector is global, not per-campaign. For an
+operational per-campaign fallback, pause all campaigns except the affected campaign, switch the
+global selector to `stalwart`, deploy, and resume only that campaign after confirming it has no
+ambiguous KumoMTA submission in flight. Kumo's injection API does not expose a server idempotency
+key, so do not replay a KumoMTA-accepted or ambiguous submission through Stalwart. Other campaigns
+must remain paused during this global transport change; this is staged fallback, not simultaneous
+per-campaign transport routing.
+
+### IPv6 outage / separate send-node fallback
+
+If the provider disables or destabilizes IPv6, keep campaign sending paused while deciding whether
+the rate-limited IPv4 fallback is adequate. If not, provision a separate send node with working
+outbound port 25 and a dedicated IPv6 address, then configure its persistent interface, PTR, A/AAAA,
+SPF, firewall, and WireGuard path to the application host. Bind KumoMTA's HTTP listener only to its
+WireGuard address, set `KUMOMTA_INJECT_HOSTNAME` to the TLS certificate name and point
+`KUMOMTA_INJECT_URL` at that private address. Set `KUMOMTA_WEBHOOK_URL` to the application's
+reachable webhook address over the private tunnel, preserving timestamped HMAC signing. Provision
+the same DKIM keys securely on the send node; never copy them through logs or commit them. Do not
+resume campaign traffic until remote egress-health reporting has been implemented and verified. Do
+not expose the injection listener or webhook to the public Internet.
+
+**Current limitation:** the existing egress probe persists directly to local PostgreSQL, so it
+cannot feed the application gate from a separate node. The steps above describe the required
+network and mail configuration, not a ready-to-enable remote deployment. Keep campaigns paused
+until remote probe reporting is implemented and the dashboard confirms fresh per-family readings.
+
+### Inbound bounce collector follow-up
+
+Stalwart remains the inbound receiver for `bounces.<domain>`, but this repository does not yet
+include a mailbox/SMTP delivery rule that parses those inbound DSNs, extracts the VERP recipient,
+and forwards the result to Sendwise. The existing bounce webhook can process a parsed notification;
+the Stalwart-to-webhook collector is still a follow-up. Until it is deployed and tested end to end,
+monitor the bounce mailbox and do not assume KumoMTA bounces are automatically reflected in
+recipient journeys or contact suppressions.
+
 ## Current implementation status
 The delivery worker and PostgreSQL-backed recovery path are covered by repository tests. Live SMTP delivery and production Stalwart configuration are not verified by those tests.
 - The worker records successful Stalwart submission as `submitted`; it does not claim inbox delivery.
