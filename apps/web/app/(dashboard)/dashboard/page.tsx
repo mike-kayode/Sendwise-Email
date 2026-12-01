@@ -39,12 +39,19 @@ type Campaign = {
 };
 
 type EgressHealth = {
-  status: "ok" | "blocked" | "unknown";
+  status: "ok" | "blocked" | "degraded" | "unknown";
   checked_at?: string | null;
   last_ok_at?: string | null;
   last_blocked_at?: string | null;
   detail?: string;
+  gate_enabled?: boolean;
+  sending_paused?: boolean;
   checks?: Array<{ host: string; ok: boolean; detail?: string; latency_ms?: number }>;
+  families?: Record<"ipv4" | "ipv6", {
+    status: "ok" | "blocked" | "degraded" | "unknown";
+    checked_at?: string | null;
+    detail?: string;
+  }>;
 };
 
 type AnalyticsOverview = {
@@ -161,20 +168,36 @@ export default function DashboardPage() {
       />
 
       {data.egress_health ? (
-        <div className={`mb-5 rounded-xl border px-4 py-3 text-sm ${data.egress_health.status === "blocked" ? "border-rose-200 bg-rose-50 text-rose-900" : data.egress_health.status === "ok" ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
+        <div className={`mb-5 rounded-xl border px-4 py-3 text-sm ${data.egress_health.sending_paused || data.egress_health.status === "blocked" ? "border-rose-200 bg-rose-50 text-rose-900" : data.egress_health.status === "ok" ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="font-medium">
-              Outbound SMTP egress: {data.egress_health.status === "blocked" ? "BLOCKED" : data.egress_health.status === "ok" ? "OK" : "PROBE NOT REPORTING"}
+              Outbound SMTP egress: {data.egress_health.sending_paused ? "BLOCKED — CAMPAIGN SENDING PAUSED" : data.egress_health.status === "blocked" ? (data.egress_health.gate_enabled ? "BLOCKED" : "BLOCKED — GATE DISABLED") : data.egress_health.status === "ok" ? "OK" : data.egress_health.status === "degraded" ? "DEGRADED" : "PROBE NOT REPORTING"}
             </p>
             <p className="text-xs opacity-80">
               Last check: {data.egress_health.checked_at ? formatDateTime(data.egress_health.checked_at) : "never"}
             </p>
           </div>
           <p className="mt-1 text-xs opacity-90">
-            {data.egress_health.status === "blocked"
-              ? "New campaign sends are paused automatically until outbound port 25 connectivity recovers."
+            {data.egress_health.sending_paused
+              ? "The configured campaign delivery address family is blocked. New campaign sends are paused until it recovers."
+              : data.egress_health.status === "blocked"
+              ? data.egress_health.gate_enabled
+                ? "IPv4 and IPv6 outbound port 25 are blocked. New campaign sends are paused until the configured delivery path recovers."
+                : "IPv4 and IPv6 outbound port 25 are blocked. The sending gate is disabled, so campaigns are not paused."
               : data.egress_health.detail || "Outbound SMTP port 25 connectivity check status."}
           </p>
+          <div className="mt-2 grid gap-1 text-xs sm:grid-cols-2">
+            {(["ipv6", "ipv4"] as const).map((family) => {
+              const status = data.egress_health?.families?.[family];
+              return (
+                <p key={family}>
+                  {family.toUpperCase()}: {status?.status?.toUpperCase() ?? "UNKNOWN"}
+                  {" · "}
+                  {status?.checked_at ? formatDateTime(status.checked_at) : "not reporting"}
+                </p>
+              );
+            })}
+          </div>
         </div>
       ) : null}
 

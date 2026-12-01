@@ -122,6 +122,41 @@ case "$campaign_transport" in
         exit 1
       }
     fi
+    [[ "${KUMOMTA_EGRESS_IPV6_SOURCE:-}" =~ ^[0-9A-Fa-f:]+$ && "${KUMOMTA_EGRESS_IPV6_SOURCE:-}" == *:* ]] || {
+      echo "KUMOMTA_EGRESS_IPV6_SOURCE must be an IPv6 literal" >&2
+      exit 1
+    }
+    ipv4_fallback="${KUMOMTA_IPV4_FALLBACK_ENABLED:-true}"
+    case "$(printf '%s' "$ipv4_fallback" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+      true|1|yes|on) ;;
+      false|0|no|off) ipv4_fallback=false ;;
+      *)
+        echo "KUMOMTA_IPV4_FALLBACK_ENABLED must be true or false" >&2
+        exit 1
+        ;;
+    esac
+    if [ "$ipv4_fallback" != "false" ]; then
+      [[ "${KUMOMTA_EGRESS_IPV4_SOURCE:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || {
+        echo "KUMOMTA_EGRESS_IPV4_SOURCE must be an IPv4 literal when fallback is enabled" >&2
+        exit 1
+      }
+    fi
+    webhook_secret="${KUMOMTA_WEBHOOK_SECRET:-${WEBHOOK_SECRET:-}}"
+    [ "${#webhook_secret}" -ge 32 ] || {
+      echo "KUMOMTA_WEBHOOK_SECRET or WEBHOOK_SECRET must contain at least 32 characters" >&2
+      exit 1
+    }
+    for path in \
+      "${KUMOMTA_INJECT_TOKEN_FILE:-./secrets/kumomta/inject-token}" \
+      "${KUMOMTA_WEBHOOK_SECRET_FILE:-./secrets/kumomta/webhook-secret}" \
+      "${KUMOMTA_INJECT_CERT_FILE:-./secrets/kumomta/tls/inject-cert.pem}" \
+      "${KUMOMTA_INJECT_KEY_FILE:-./secrets/kumomta/tls/inject-key.pem}" \
+      "${KUMOMTA_DKIM_CONFIG_FILE:-./secrets/kumomta/dkim_data.toml}"; do
+      [ -f "$path" ] || {
+        echo "KumoMTA required file does not exist: $path" >&2
+        exit 1
+      }
+    done
     ;;
   *)
     echo "CAMPAIGN_TRANSPORT must be stalwart or kumomta" >&2
@@ -185,6 +220,11 @@ done
 if [ -n "${KUMOMTA_WEBHOOK_SECRET:-}" ] &&
   [ "${#KUMOMTA_WEBHOOK_SECRET}" -lt 32 ]; then
   echo "KUMOMTA_WEBHOOK_SECRET must contain at least 32 characters when set" >&2
+  exit 1
+fi
+if [ -n "${KUMOMTA_INJECT_HOSTNAME:-}" ] &&
+  [[ ! "$KUMOMTA_INJECT_HOSTNAME" =~ ^[A-Za-z0-9.-]+$ ]]; then
+  echo "KUMOMTA_INJECT_HOSTNAME must be a DNS hostname" >&2
   exit 1
 fi
 

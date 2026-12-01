@@ -16,4 +16,20 @@ groups:
           severity: critical
         annotations:
           summary: Outbound SMTP egress is blocked
-          description: Sendwise cannot open outbound TCP port 25 to configured public MX hosts. New campaign sends are paused until connectivity recovers.
+          description: Sendwise cannot open outbound TCP port 25 over IPv4 or IPv6. Stalwart-gated campaign sends are paused until connectivity recovers.
+      - alert: DeliveryEgressIPv6Blocked
+        expr: delivery_egress_family_blocked{family="ipv6"} == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: KumoMTA IPv6 outbound path is blocked
+          description: The configured primary KumoMTA IPv6 source cannot reach the monitored public MX hosts.
+      - alert: DeliveryEgressIPv4Blocked
+        expr: delivery_egress_family_blocked{family="ipv4"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: KumoMTA IPv4 fallback outbound path is blocked
+          description: The throttled IPv4 fallback cannot reach the monitored public MX hosts.

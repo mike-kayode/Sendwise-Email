@@ -1,0 +1,15 @@
+ALTER TABLE delivery_egress_health
+    ADD COLUMN IF NOT EXISTS ipv4_status text NOT NULL DEFAULT 'unknown',
+    ADD COLUMN IF NOT EXISTS ipv4_checked_at timestamptz,
+    ADD COLUMN IF NOT EXISTS ipv4_last_ok_at timestamptz,
+    ADD COLUMN IF NOT EXISTS ipv4_last_blocked_at timestamptz,
+    ADD COLUMN IF NOT EXISTS ipv4_detail text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS ipv4_checks jsonb NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS ipv4_consecutive_failures integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS ipv6_status text NOT NULL DEFAULT 'unknown',
+    ADD COLUMN IF NOT EXISTS ipv6_checked_at timestamptz,
+    ADD COLUMN IF NOT EXISTS ipv6_last_ok_at timestamptz,
+    ADD COLUMN IF NOT EXISTS ipv6_last_blocked_at timestamptz,
+    ADD COLUMN IF NOT EXISTS ipv6_detail text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS ipv6_checks jsonb NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS ipv6_consecutive_failures integer NOT NULL DEFAULT 0;

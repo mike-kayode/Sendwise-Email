@@ -1,0 +1,67 @@
+name: email-platform
+
+services:
+  kumomta:
+    image: ghcr.io/kumocorp/kumomta:2026.09.29-b90d8bc1
+    network_mode: host
+    environment:
+      KUMOMTA_INJECT_LISTEN: ${KUMOMTA_INJECT_LISTEN:-${DOCKER_HOST_GATEWAY_IP:-172.17.0.1}:8000}
+      KUMOMTA_EGRESS_IPV6_SOURCE: ${KUMOMTA_EGRESS_IPV6_SOURCE:?Set KUMOMTA_EGRESS_IPV6_SOURCE to the host IPv6 egress address}
+      KUMOMTA_EGRESS_IPV4_SOURCE: ${KUMOMTA_EGRESS_IPV4_SOURCE:-}
+      KUMOMTA_IPV4_FALLBACK_ENABLED: ${KUMOMTA_IPV4_FALLBACK_ENABLED:-true}
+      KUMOMTA_WEBHOOK_URL: ${KUMOMTA_WEBHOOK_URL:-http://127.0.0.1:18080/api/v1/webhooks/kumomta-events}
+      KUMOMTA_DKIM_CONFIG: /opt/kumomta/etc/policy/dkim_data.toml
+      KUMOMTA_INJECT_TLS_CERT_FILE: /run/secrets/kumomta_inject_cert
+      KUMOMTA_INJECT_TLS_KEY_FILE: /run/secrets/kumomta_inject_key
+    secrets:
+      - kumomta_inject_token
+      - kumomta_webhook_secret
+      - kumomta_inject_cert
+      - kumomta_inject_key
+    volumes:
+      - ./infrastructure/kumomta/init.lua:/opt/kumomta/etc/policy/init.lua:ro
+      - ./infrastructure/kumomta/shaping.toml:/opt/kumomta/etc/policy/shaping.toml:ro
+      - ${KUMOMTA_DKIM_CONFIG_FILE:?Run scripts/kumomta-import-dkim-key.sh for each verified domain}:/opt/kumomta/etc/policy/dkim_data.toml:ro
+      - ${KUMOMTA_DKIM_DIR:-./secrets/kumomta/dkim}:/opt/kumomta/etc/dkim:ro
+      - kumomta-data:/var/lib/kumomta
+    restart: unless-stopped
+
+  prometheus:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - --config.file=/etc/prometheus/kumomta.yml
+      - --storage.tsdb.path=/prometheus
+    secrets:
+      - kumomta_inject_token
+    volumes:
+      - ./infrastructure/kumomta/prometheus.yml:/etc/prometheus/kumomta.yml:ro
+
+  api:
+    ports: !override
+      - "127.0.0.1:18080:8080"
+
+  worker:
+    environment:
+      KUMOMTA_INJECT_CA_FILE: /run/secrets/kumomta_inject_cert
+      KUMOMTA_INJECT_URL: ${KUMOMTA_INJECT_URL:-https://host.docker.internal:8000/api/inject/v1}
+    secrets:
+      - kumomta_inject_cert
+
+  egress-probe:
+    network_mode: host
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-email}:${POSTGRES_PASSWORD:-email}@127.0.0.1:5432/${POSTGRES_DB:-email_platform}?sslmode=disable
+
+secrets:
+  kumomta_inject_token:
+    file: ${KUMOMTA_INJECT_TOKEN_FILE:-./secrets/kumomta/inject-token}
+  kumomta_webhook_secret:
+    file: ${KUMOMTA_WEBHOOK_SECRET_FILE:-./secrets/kumomta/webhook-secret}
+  kumomta_inject_cert:
+    file: ${KUMOMTA_INJECT_CERT_FILE:-./secrets/kumomta/tls/inject-cert.pem}
+  kumomta_inject_key:
+    file: ${KUMOMTA_INJECT_KEY_FILE:-./secrets/kumomta/tls/inject-key.pem}
+
+volumes:
+  kumomta-data:

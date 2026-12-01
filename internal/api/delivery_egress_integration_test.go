@@ -32,17 +32,22 @@ func TestDeliveryEgressHealthPersistReadAndGateFlip(t *testing.T) {
 	logger := observability.NewLogger("test", "worker")
 	w := worker.New(config.Config{DeliveryEgressGateEnabled: true, DeliveryEgressCheckInterval: 5 * time.Minute}, integrationPool, nil, nil, nil, nil, logger)
 	server := newIntegrationServer(t)
+	server.cfg.DeliveryEgressGateEnabled = true
 	token := integrationToken(t, orgID, "owner")
 
 	upsert := func(status string, checkedAt time.Time) {
 		t.Helper()
 		_, err := integrationPool.Exec(ctx, `
 			INSERT INTO delivery_egress_health
-				(id, status, checked_at, last_ok_at, last_blocked_at, detail, checks, consecutive_failures, unconfirmed_failure, updated_at)
+				(id, status, checked_at, last_ok_at, last_blocked_at, detail, checks, consecutive_failures, unconfirmed_failure, updated_at,
+				 ipv4_status, ipv4_checked_at, ipv4_detail, ipv4_checks,
+				 ipv6_status, ipv6_checked_at, ipv6_detail, ipv6_checks)
 			VALUES (1::smallint, $1::text, $2::timestamptz,
 			        CASE WHEN $1::text = 'ok' THEN $2::timestamptz ELSE NULL END,
 			        CASE WHEN $1::text = 'blocked' THEN $2::timestamptz ELSE NULL END,
-			        $3::text, $4::jsonb, $5::integer, false, $2::timestamptz)
+			        $3::text, $4::jsonb, $5::integer, false, $2::timestamptz,
+			        $1::text, $2::timestamptz, $3::text, $4::jsonb,
+			        $1::text, $2::timestamptz, $3::text, $4::jsonb)
 			ON CONFLICT (id) DO UPDATE SET
 				status = EXCLUDED.status,
 				checked_at = EXCLUDED.checked_at,
@@ -52,6 +57,14 @@ func TestDeliveryEgressHealthPersistReadAndGateFlip(t *testing.T) {
 				checks = EXCLUDED.checks,
 				consecutive_failures = EXCLUDED.consecutive_failures,
 				unconfirmed_failure = EXCLUDED.unconfirmed_failure,
+				ipv4_status = EXCLUDED.ipv4_status,
+				ipv4_checked_at = EXCLUDED.ipv4_checked_at,
+				ipv4_detail = EXCLUDED.ipv4_detail,
+				ipv4_checks = EXCLUDED.ipv4_checks,
+				ipv6_status = EXCLUDED.ipv6_status,
+				ipv6_checked_at = EXCLUDED.ipv6_checked_at,
+				ipv6_detail = EXCLUDED.ipv6_detail,
+				ipv6_checks = EXCLUDED.ipv6_checks,
 				updated_at = EXCLUDED.updated_at
 		`, status, checkedAt.UTC(), "detail-"+status, `[{"host":"mx.example:25","ok":true}]`, 0)
 		if err != nil {
@@ -92,6 +105,9 @@ func TestDeliveryEgressHealthPersistReadAndGateFlip(t *testing.T) {
 	if resp.Status != "blocked" {
 		t.Fatalf("api egress status=%q; want blocked", resp.Status)
 	}
+	if !resp.GateEnabled || !resp.SendingPaused {
+		t.Fatalf("blocked api health gate_enabled=%v sending_paused=%v; want both true", resp.GateEnabled, resp.SendingPaused)
+	}
 
 	upsert("ok", time.Now().UTC().Add(2*time.Second))
 	if blocked, reason := w.DeliveryEgressGateBlocked(ctx); blocked {
@@ -103,6 +119,7 @@ func TestDeliveryEgressHealthPersistReadAndGateFlip(t *testing.T) {
 	}
 
 	disabled := worker.New(config.Config{DeliveryEgressGateEnabled: false, DeliveryEgressCheckInterval: 5 * time.Minute}, integrationPool, nil, nil, nil, nil, logger)
+	server.cfg.DeliveryEgressGateEnabled = false
 	upsert("blocked", time.Now().UTC().Add(3*time.Second))
 	if blocked, reason := disabled.DeliveryEgressGateBlocked(ctx); blocked {
 		t.Fatalf("disabled gate blocked=%v reason=%q; want unblocked when gate disabled", blocked, reason)
@@ -110,6 +127,9 @@ func TestDeliveryEgressHealthPersistReadAndGateFlip(t *testing.T) {
 	resp = getAPI()
 	if resp.Status != "blocked" {
 		t.Fatalf("api egress status=%q; want blocked status visible when gate disabled", resp.Status)
+	}
+	if resp.GateEnabled || resp.SendingPaused {
+		t.Fatalf("disabled api health gate_enabled=%v sending_paused=%v; want both false", resp.GateEnabled, resp.SendingPaused)
 	}
 }
 
@@ -134,12 +154,17 @@ func TestDeliveryEgressHealthStaleReadingIsFailOpen(t *testing.T) {
 
 	_, err := integrationPool.Exec(ctx, `
 		INSERT INTO delivery_egress_health
-			(id, status, checked_at, last_blocked_at, detail, checks, consecutive_failures, unconfirmed_failure, updated_at)
-		VALUES (1::smallint, 'blocked', $1::timestamptz, $1::timestamptz, 'old blocked', '[]'::jsonb, 2, false, $1::timestamptz)
+			(id, status, checked_at, last_blocked_at, detail, checks, consecutive_failures, unconfirmed_failure, updated_at,
+			 ipv4_status, ipv4_checked_at, ipv4_detail, ipv6_status, ipv6_checked_at, ipv6_detail)
+		VALUES (1::smallint, 'blocked', $1::timestamptz, $1::timestamptz, 'old blocked', '[]'::jsonb, 2, false, $1::timestamptz,
+		        'blocked', $1::timestamptz, 'old blocked IPv4', 'blocked', $1::timestamptz, 'old blocked IPv6')
 		ON CONFLICT (id) DO UPDATE SET
 			status = EXCLUDED.status, checked_at = EXCLUDED.checked_at, last_blocked_at = EXCLUDED.last_blocked_at,
 			detail = EXCLUDED.detail, checks = EXCLUDED.checks, consecutive_failures = EXCLUDED.consecutive_failures,
-			unconfirmed_failure = EXCLUDED.unconfirmed_failure, updated_at = EXCLUDED.updated_at
+			unconfirmed_failure = EXCLUDED.unconfirmed_failure,
+			ipv4_status = EXCLUDED.ipv4_status, ipv4_checked_at = EXCLUDED.ipv4_checked_at, ipv4_detail = EXCLUDED.ipv4_detail,
+			ipv6_status = EXCLUDED.ipv6_status, ipv6_checked_at = EXCLUDED.ipv6_checked_at, ipv6_detail = EXCLUDED.ipv6_detail,
+			updated_at = EXCLUDED.updated_at
 	`, time.Now().UTC().Add(-20*time.Minute))
 	if err != nil {
 		t.Fatalf("insert stale blocked row: %v", err)
@@ -172,7 +197,7 @@ func TestDeliveryEgressHealthStaleReadingIsFailOpen(t *testing.T) {
 	}
 }
 
-func TestDeliveryEgressProbeRestartSequence(t *testing.T) {
+func TestDeliveryEgressProbeTracksAddressFamilies(t *testing.T) {
 	if integrationPool == nil {
 		t.Skip("TEST_DATABASE_URL is required for delivery egress probe integration")
 	}
@@ -191,12 +216,12 @@ func TestDeliveryEgressProbeRestartSequence(t *testing.T) {
 			t.Fatalf("reset egress health: %v", err)
 		}
 	}
-	read := func() (status string, failures int, unconfirmed bool) {
+	read := func() (status, ipv4Status, ipv6Status string, ipv4Failures, ipv6Failures int) {
 		t.Helper()
 		err := integrationPool.QueryRow(ctx, `
-			SELECT status, consecutive_failures, COALESCE(unconfirmed_failure, false)
+			SELECT status, ipv4_status, ipv6_status, ipv4_consecutive_failures, ipv6_consecutive_failures
 			FROM delivery_egress_health WHERE id = 1::smallint
-		`).Scan(&status, &failures, &unconfirmed)
+		`).Scan(&status, &ipv4Status, &ipv6Status, &ipv4Failures, &ipv6Failures)
 		if err != nil {
 			t.Fatalf("read egress health: %v", err)
 		}
@@ -206,53 +231,57 @@ func TestDeliveryEgressProbeRestartSequence(t *testing.T) {
 	failDial := func(network, address string, timeout time.Duration) (net.Conn, error) {
 		return nil, &net.OpError{Op: "dial", Net: network, Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 25}, Err: context.DeadlineExceeded}
 	}
-	okDial := func(network, address string, timeout time.Duration) (net.Conn, error) {
+	ipv6OkDial := func(network, address string, timeout time.Duration) (net.Conn, error) {
+		if network == "tcp4" {
+			return nil, context.DeadlineExceeded
+		}
 		c1, c2 := net.Pipe()
 		_ = c2.Close()
 		return c1, nil
 	}
 
 	reset()
-	// First failed cycle on a fresh process: unconfirmed, fail-open, exit non-zero.
-	c1 := egressprobe.NewChecker(integrationPool, cfg, logger)
-	c1.SetDialFn(failDial)
-	if !c1.RunCheck(ctx) {
-		t.Fatalf("first failed cycle should request exit/restart")
+	checker := egressprobe.NewChecker(integrationPool, cfg, logger)
+	checker.SetDialFn(failDial)
+	if !checker.RunCheck(ctx) {
+		t.Fatal("both failed families should be reported as unreachable")
 	}
-	status, failures, unconfirmed := read()
-	if status != "unknown" || failures != 0 || !unconfirmed {
-		t.Fatalf("after first failure got status=%q failures=%d unconfirmed=%v; want unknown,0,true", status, failures, unconfirmed)
-	}
-
-	// Seen again after fresh start: counts toward blocked.
-	c2 := egressprobe.NewChecker(integrationPool, cfg, logger)
-	c2.SetDialFn(failDial)
-	if !c2.RunCheck(ctx) {
-		t.Fatalf("second failed cycle should request exit/restart")
-	}
-	status, failures, unconfirmed = read()
-	if status != "unknown" || failures != 1 || !unconfirmed {
-		t.Fatalf("after second failure got status=%q failures=%d unconfirmed=%v; want unknown,1,true", status, failures, unconfirmed)
+	status, ipv4Status, ipv6Status, ipv4Failures, ipv6Failures := read()
+	if status != "unknown" || ipv4Status != "unknown" || ipv6Status != "unknown" || ipv4Failures != 1 || ipv6Failures != 1 {
+		t.Fatalf("first failed cycle = status %q, IPv4 %q/%d, IPv6 %q/%d; want all unknown after one failure",
+			status, ipv4Status, ipv4Failures, ipv6Status, ipv6Failures)
 	}
 
-	c3 := egressprobe.NewChecker(integrationPool, cfg, logger)
-	c3.SetDialFn(failDial)
-	if !c3.RunCheck(ctx) {
-		t.Fatalf("third failed cycle should request exit/restart")
+	if !checker.RunCheck(ctx) {
+		t.Fatal("both failed families should continue to report unreachable")
 	}
-	status, failures, unconfirmed = read()
-	if status != "blocked" || failures != 2 || !unconfirmed {
-		t.Fatalf("after third failure got status=%q failures=%d unconfirmed=%v; want blocked,2,true", status, failures, unconfirmed)
+	status, ipv4Status, ipv6Status, ipv4Failures, ipv6Failures = read()
+	if status != "blocked" || ipv4Status != "blocked" || ipv6Status != "blocked" || ipv4Failures != 2 || ipv6Failures != 2 {
+		t.Fatalf("second failed cycle = status %q, IPv4 %q/%d, IPv6 %q/%d; want both blocked",
+			status, ipv4Status, ipv4Failures, ipv6Status, ipv6Failures)
 	}
 
-	// Success after restart clears state.
-	c4 := egressprobe.NewChecker(integrationPool, cfg, logger)
-	c4.SetDialFn(okDial)
-	if c4.RunCheck(ctx) {
-		t.Fatalf("successful cycle should not request exit")
+	checker.SetDialFn(ipv6OkDial)
+	if checker.RunCheck(ctx) {
+		t.Fatal("one reachable family should make the combined cycle reachable")
 	}
-	status, failures, unconfirmed = read()
-	if status != "ok" || failures != 0 || unconfirmed {
-		t.Fatalf("after recovery got status=%q failures=%d unconfirmed=%v; want ok,0,false", status, failures, unconfirmed)
+	status, ipv4Status, ipv6Status, ipv4Failures, ipv6Failures = read()
+	if status != "degraded" || ipv4Status != "blocked" || ipv6Status != "ok" || ipv4Failures != 3 || ipv6Failures != 0 {
+		t.Fatalf("partial recovery = status %q, IPv4 %q/%d, IPv6 %q/%d; want IPv4 blocked and IPv6 ok",
+			status, ipv4Status, ipv4Failures, ipv6Status, ipv6Failures)
+	}
+
+	checker.SetDialFn(func(network, address string, timeout time.Duration) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	})
+	if checker.RunCheck(ctx) {
+		t.Fatal("two successful families should be reachable")
+	}
+	status, ipv4Status, ipv6Status, ipv4Failures, ipv6Failures = read()
+	if status != "ok" || ipv4Status != "ok" || ipv6Status != "ok" || ipv4Failures != 0 || ipv6Failures != 0 {
+		t.Fatalf("recovered = status %q, IPv4 %q/%d, IPv6 %q/%d; want both ok",
+			status, ipv4Status, ipv4Failures, ipv6Status, ipv6Failures)
 	}
 }

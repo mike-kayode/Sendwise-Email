@@ -68,7 +68,7 @@ var (
 	DeliveryEgressBlocked = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "delivery_egress_blocked",
-			Help: "Whether outbound SMTP port 25 egress checks are blocked (1 blocked, 0 ok).",
+			Help: "Whether both IPv4 and IPv6 outbound SMTP port 25 checks are blocked (1 blocked, 0 otherwise).",
 		},
 	)
 
@@ -78,12 +78,29 @@ var (
 			Help: "Unix timestamp of the last outbound SMTP port 25 egress health check.",
 		},
 	)
+
+	DeliveryEgressFamilyBlocked = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "delivery_egress_family_blocked",
+			Help: "Whether outbound SMTP port 25 is blocked for an IP family (1 blocked, 0 otherwise).",
+		},
+		[]string{"family"},
+	)
+
+	DeliveryEgressFamilyLastCheckTimestamp = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "delivery_egress_family_last_check_timestamp_seconds",
+			Help: "Unix timestamp of the last outbound SMTP port 25 check for an IP family.",
+		},
+		[]string{"family"},
+	)
 )
 
 func init() {
 	prometheus.MustRegister(HTTPRequests, HTTPDuration, DeliveryJobs, ProviderFallbacks,
 		QueuePolls, SMTPBreakerOpen, DeliveryJourneyStuckMessages, DeliveryEgressBlocked,
-		DeliveryEgressLastCheckTimestamp)
+		DeliveryEgressLastCheckTimestamp, DeliveryEgressFamilyBlocked,
+		DeliveryEgressFamilyLastCheckTimestamp)
 }
 
 func MetricsHandler() http.Handler {

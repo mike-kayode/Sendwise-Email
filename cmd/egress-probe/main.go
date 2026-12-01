@@ -36,6 +36,8 @@ func main() {
 		"interval", cfg.DeliveryEgressCheckInterval.String(),
 		"hosts", strings.Join(cfg.DeliveryEgressCheckHosts, ","),
 		"gate_enabled", cfg.DeliveryEgressGateEnabled,
+		"ipv4_source_configured", cfg.KumoEgressIPv4Source != "",
+		"ipv6_source_configured", cfg.KumoEgressIPv6Source != "",
 	)
 
 	checker := egressprobe.NewChecker(pool, cfg, logger)

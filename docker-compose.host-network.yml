@@ -41,6 +41,7 @@ services:
       SMTP_ADDR: host.docker.internal:587
       SMTP_HOST: ${STALWART_HOSTNAME:?Set STALWART_HOSTNAME}
       STALWART_MANAGEMENT_URL: http://host.docker.internal:18081
+      KUMOMTA_INJECT_URL: ${KUMOMTA_INJECT_URL:-https://host.docker.internal:8000/api/inject/v1}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

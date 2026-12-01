@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -125,6 +128,29 @@ func NewKumoTransport(endpoint, token string, maxConcurrency int, ledger KumoSub
 		ledger: ledger,
 		slots:  make(chan struct{}, maxConcurrency),
 	}
+}
+
+func NewKumoTransportWithCA(endpoint, token string, maxConcurrency int, ledger KumoSubmissionLedger, caFile string) (*KumoTransport, error) {
+	transport := NewKumoTransport(endpoint, token, maxConcurrency, ledger)
+	if strings.TrimSpace(caFile) == "" {
+		return transport, nil
+	}
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read KumoMTA injection CA certificate: %w", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return nil, errors.New("KumoMTA injection CA file contains no valid certificates")
+	}
+	transport.client.Transport = &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    roots,
+		},
+		MaxIdleConnsPerHost: maxConcurrency,
+	}
+	return transport, nil
 }
 
 type kumoInjectRequest struct {

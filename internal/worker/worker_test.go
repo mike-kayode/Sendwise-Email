@@ -54,6 +54,21 @@ func TestIsTerminalJobStatus(t *testing.T) {
 	}
 }
 
+func TestEgressGateUsesConfiguredDeliveryFamily(t *testing.T) {
+	if egressStatusBlocks("kumomta", "degraded", "ok") {
+		t.Fatal("KumoMTA gate blocked while its configured IPv6 path is healthy")
+	}
+	if !egressStatusBlocks("kumomta", "degraded", "blocked") {
+		t.Fatal("KumoMTA gate did not block when its configured IPv6 path was blocked")
+	}
+	if egressStatusBlocks("stalwart", "degraded", "blocked") {
+		t.Fatal("Stalwart gate blocked when IPv4 remained available")
+	}
+	if !egressStatusBlocks("stalwart", "blocked", "blocked") {
+		t.Fatal("Stalwart gate did not block when both families were blocked")
+	}
+}
+
 func TestDomainOf(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -28,6 +28,7 @@ tmp/
 # Deploy backups (contain full database dumps — never commit)
 backups/
 secrets/stalwart/certs/
+secrets/kumomta/
 
 # stray/local artifacts
 email.csv

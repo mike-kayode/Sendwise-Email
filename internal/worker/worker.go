@@ -1942,13 +1942,14 @@ func (w *Worker) RefreshDeliveryEgressHealthMetricsForTest(ctx context.Context) 
 }
 
 func (w *Worker) refreshDeliveryEgressHealthMetrics(ctx context.Context) {
-	var status string
+	var status, ipv4Status, ipv6Status string
 	var checkedAt time.Time
+	var ipv4CheckedAt, ipv6CheckedAt *time.Time
 	err := w.pool.QueryRow(ctx, `
-		SELECT status, checked_at
+		SELECT status, checked_at, ipv4_status, ipv4_checked_at, ipv6_status, ipv6_checked_at
 		FROM delivery_egress_health
 		WHERE id = 1::smallint
-	`).Scan(&status, &checkedAt)
+	`).Scan(&status, &checkedAt, &ipv4Status, &ipv4CheckedAt, &ipv6Status, &ipv6CheckedAt)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			w.logger.Warn("read delivery egress health for metrics", "error", err)
@@ -1959,13 +1960,32 @@ func (w *Worker) refreshDeliveryEgressHealthMetrics(ctx context.Context) {
 	if interval <= 0 {
 		interval = 5 * time.Minute
 	}
-	stale := time.Since(checkedAt) > 3*interval
-	if status == "blocked" && !stale {
+	if status == "blocked" && time.Since(checkedAt) <= 3*interval {
 		observability.DeliveryEgressBlocked.Set(1)
 	} else {
 		observability.DeliveryEgressBlocked.Set(0)
 	}
 	observability.DeliveryEgressLastCheckTimestamp.Set(float64(checkedAt.Unix()))
+	for _, family := range []struct {
+		name      string
+		status    string
+		checkedAt *time.Time
+	}{
+		{name: "ipv4", status: ipv4Status, checkedAt: ipv4CheckedAt},
+		{name: "ipv6", status: ipv6Status, checkedAt: ipv6CheckedAt},
+	} {
+		familyFresh := family.checkedAt != nil && time.Since(*family.checkedAt) <= 3*interval
+		if family.status == "blocked" && familyFresh {
+			observability.DeliveryEgressFamilyBlocked.WithLabelValues(family.name).Set(1)
+		} else {
+			observability.DeliveryEgressFamilyBlocked.WithLabelValues(family.name).Set(0)
+		}
+		lastCheck := float64(0)
+		if family.checkedAt != nil {
+			lastCheck = float64(family.checkedAt.Unix())
+		}
+		observability.DeliveryEgressFamilyLastCheckTimestamp.WithLabelValues(family.name).Set(lastCheck)
+	}
 }
 
 func (w *Worker) DeliveryEgressGateBlocked(ctx context.Context) (bool, string) {
@@ -1976,14 +1996,15 @@ func (w *Worker) deliveryEgressBlocked(ctx context.Context) (bool, string) {
 	if !w.cfg.DeliveryEgressGateEnabled {
 		return false, ""
 	}
-	var status string
-	var detail string
+	var status, detail, ipv6Status, ipv6Detail string
 	var checkedAt time.Time
+	var ipv6CheckedAt *time.Time
 	err := w.pool.QueryRow(ctx, `
-		SELECT status, COALESCE(detail, ''), checked_at
+		SELECT status, COALESCE(detail, ''), checked_at,
+		       ipv6_status, COALESCE(ipv6_detail, ''), ipv6_checked_at
 		FROM delivery_egress_health
 		WHERE id = 1::smallint
-	`).Scan(&status, &detail, &checkedAt)
+	`).Scan(&status, &detail, &checkedAt, &ipv6Status, &ipv6Detail, &ipv6CheckedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, ""
@@ -1995,10 +2016,23 @@ func (w *Worker) deliveryEgressBlocked(ctx context.Context) (bool, string) {
 	if interval <= 0 {
 		interval = 5 * time.Minute
 	}
+	if w.cfg.CampaignTransport == "kumomta" {
+		if ipv6CheckedAt == nil || time.Since(*ipv6CheckedAt) > 3*interval {
+			return false, ""
+		}
+		return egressStatusBlocks(w.cfg.CampaignTransport, status, ipv6Status), ipv6Detail
+	}
 	if time.Since(checkedAt) > 3*interval {
 		return false, ""
 	}
-	return status == "blocked", detail
+	return egressStatusBlocks(w.cfg.CampaignTransport, status, ipv6Status), detail
+}
+
+func egressStatusBlocks(campaignTransport, aggregateStatus, ipv6Status string) bool {
+	if campaignTransport == "kumomta" {
+		return ipv6Status == "blocked"
+	}
+	return aggregateStatus == "blocked"
 }
 
 func personalizationData(row *jobRow, unsubscribeURL string) map[string]string {

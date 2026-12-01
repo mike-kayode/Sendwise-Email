@@ -39,6 +39,7 @@ type Config struct {
 	CampaignTransport                  string
 	KumoInjectURL                      string
 	KumoInjectToken                    string
+	KumoInjectCAFile                   string
 	KumoMaxConcurrency                 int
 	BounceDomain                       string
 	StalwartManagementURL              string
@@ -63,6 +64,8 @@ type Config struct {
 	DeliveryEgressCheckTimeout         time.Duration
 	DeliveryEgressCheckHosts           []string
 	DeliveryEgressGateEnabled          bool
+	KumoEgressIPv4Source               string
+	KumoEgressIPv6Source               string
 	MaxDailyEmails                     int
 	WarmupStartPerDay                  int
 	WarmupGrowthFactor                 float64
@@ -300,6 +303,7 @@ func load(lookup func(string) string) (Config, error) {
 		CampaignTransport:                  strings.ToLower(strings.TrimSpace(getenv(lookup, "CAMPAIGN_TRANSPORT", "stalwart"))),
 		KumoInjectURL:                      strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_URL", "")),
 		KumoInjectToken:                    strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_TOKEN", "")),
+		KumoInjectCAFile:                   strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_CA_FILE", "")),
 		KumoMaxConcurrency:                 kumoMaxConcurrency,
 		BounceDomain:                       strings.ToLower(getenv(lookup, "BOUNCE_DOMAIN", "bounces.sendwise.test")),
 		StalwartManagementURL:              strings.TrimRight(getenv(lookup, "STALWART_MANAGEMENT_URL", "http://127.0.0.1:8081"), "/"),
@@ -324,6 +328,8 @@ func load(lookup func(string) string) (Config, error) {
 		DeliveryEgressCheckTimeout:         deliveryEgressCheckTimeout,
 		DeliveryEgressCheckHosts:           deliveryEgressCheckHosts,
 		DeliveryEgressGateEnabled:          deliveryEgressGateEnabled,
+		KumoEgressIPv4Source:               strings.TrimSpace(getenv(lookup, "KUMOMTA_EGRESS_IPV4_SOURCE", "")),
+		KumoEgressIPv6Source:               strings.TrimSpace(getenv(lookup, "KUMOMTA_EGRESS_IPV6_SOURCE", "")),
 		MaxDailyEmails:                     maxDailyEmails,
 		WarmupStartPerDay:                  warmupStartPerDay,
 		WarmupGrowthFactor:                 warmupGrowthFactor,

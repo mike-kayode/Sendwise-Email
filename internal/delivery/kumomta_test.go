@@ -3,11 +3,13 @@ package delivery
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,6 +122,30 @@ func TestKumoTransportInjectsPerRecipientEnvelopeAndMetadata(t *testing.T) {
 	}
 	if result == nil || !result.Accepted || result.MessageID != "kumo:job-1" {
 		t.Fatalf("Send() result = %+v", result)
+	}
+}
+
+func TestKumoTransportUsesConfiguredInjectionCA(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"success_count":1,"fail_count":0}`)
+	}))
+	defer server.Close()
+
+	caFile := t.TempDir() + "/ca.pem"
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	if err := os.WriteFile(caFile, certificate, 0600); err != nil {
+		t.Fatalf("write test CA file: %v", err)
+	}
+	transport, err := NewKumoTransportWithCA(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger(), caFile)
+	if err != nil {
+		t.Fatalf("configure transport CA: %v", err)
+	}
+	result, err := transport.Send(context.Background(), validKumoMessage())
+	if err != nil {
+		t.Fatalf("Send() with configured CA: %v", err)
+	}
+	if result == nil || !result.Accepted {
+		t.Fatalf("Send() result = %+v, want accepted", result)
 	}
 }
 

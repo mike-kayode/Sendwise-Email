@@ -102,6 +102,13 @@ case "${STALWART_HOST_NETWORK:-false}" in
     ;;
 esac
 
+KUMOMTA_ENABLED=0
+if [ "${CAMPAIGN_TRANSPORT:-stalwart}" = "kumomta" ]; then
+KUMOMTA_ENABLED=1
+COMPOSE+=(-f "$ROOT/infrastructure/kumomta/docker-compose.yml")
+ROLLBACK_SERVICES+=(kumomta)
+fi
+
 APP_ENV_VALUE="${APP_ENV:-development}"
 ENVIRONMENT="${ENVIRONMENT_ARG:-$APP_ENV_VALUE}"
 
@@ -345,6 +352,9 @@ start_stack() {
   fi
   log "Starting application services (--no-deps)..."
   local services=(api worker identity workspace gateway web egress-probe caddy)
+  if [ "$KUMOMTA_ENABLED" -eq 1 ]; then
+    services+=(kumomta)
+  fi
   "${COMPOSE[@]}" up -d --no-deps "${services[@]}"
   log "Stack started"
 }
@@ -485,11 +495,18 @@ egress_probe_smoke_check() {
 smoke_tests() {
   log "Running smoke tests against the combined stack..."
   local api_host_port=8080
-  if [ "$HOST_NETWORK_ENABLED" -eq 1 ]; then
+  if [ "$HOST_NETWORK_ENABLED" -eq 1 ] || [ "$KUMOMTA_ENABLED" -eq 1 ]; then
     api_host_port=18080
   fi
   host_network_admin_bind_check
   host_network_admin_proxy_check
+  if [ "$KUMOMTA_ENABLED" -eq 1 ]; then
+    local kumomta_container kumomta_running
+    kumomta_container="$("${COMPOSE[@]}" ps -q kumomta)"
+    [ -n "$kumomta_container" ] || fail "KumoMTA container is missing after deployment"
+    kumomta_running="$(docker inspect -f '{{.State.Running}}' "$kumomta_container" 2>/dev/null || true)"
+    [ "$kumomta_running" = "true" ] || fail "KumoMTA container is not running; inspect its logs before enabling campaign traffic"
+  fi
   http_check "legacy-api-ready"  "http://127.0.0.1:$api_host_port/readyz" "-"
   http_check "identity-ready"    "http://127.0.0.1:8082/readyz" "-"
   http_check "workspace-ready"   "http://127.0.0.1:8083/readyz" "-"

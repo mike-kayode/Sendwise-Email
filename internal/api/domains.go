@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -434,6 +435,54 @@ func (s *Server) domainDNSRecords(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"domain":      d,
 		"dns_records": dnsRecordsFor(*d, d.VerificationStatus, s.cfg.TrackingBaseURL, s.cfg.SPFInclude),
+	})
+}
+
+func (s *Server) downloadDomainDKIMPrivateKey(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := uuid.Parse(id); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid_domain_id", "The sending domain ID is invalid.")
+		return
+	}
+	if s.cfg.DKIMEncryptionKey == "" {
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "The DKIM encryption key is not configured.")
+		return
+	}
+
+	var domain, selector, encryptedPrivateKey string
+	err := s.pool.QueryRow(r.Context(), `
+		SELECT domain, dkim_selector, COALESCE(dkim_private_key, '')
+		FROM sending_domains
+		WHERE id = $1::uuid AND organization_id = $2::uuid
+	`, id, s.organizationID(r)).Scan(&domain, &selector, &encryptedPrivateKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		httpx.Error(w, http.StatusNotFound, "domain_not_found", "The sending domain could not be found.")
+		return
+	}
+	if err != nil {
+		s.logger.Error("load sending-domain DKIM key", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not load the sending-domain DKIM key.")
+		return
+	}
+
+	privateKeyDER, err := decryptDKIMPrivateKey(s.cfg.DKIMEncryptionKey, encryptedPrivateKey)
+	if err != nil {
+		s.logger.Error("decrypt sending-domain DKIM key", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not decrypt the sending-domain DKIM key.")
+		return
+	}
+	privateKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte(privateKeyDER)})
+	if privateKeyPEM == nil {
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not encode the sending-domain DKIM key.")
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("Pragma", "no-cache")
+	httpx.JSON(w, http.StatusOK, map[string]string{
+		"domain":      domain,
+		"selector":    selector,
+		"private_key": string(privateKeyPEM),
 	})
 }
 

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { CheckCircle2, Copy, Globe, Plus, RefreshCw, ShieldCheck, Trash2, XCircle, Send } from "lucide-react";
+import { CheckCircle2, Copy, Download, Globe, Plus, RefreshCw, ShieldCheck, Trash2, XCircle, Send } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { StatusBadge, Badge } from "@/components/ui/badge";
@@ -201,6 +201,7 @@ export default function DomainsPage() {
   const [verifyingAll, setVerifyingAll] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [downloadingDkimKeyId, setDownloadingDkimKeyId] = useState<string | null>(null);
   const [updatingTransactionalId, setUpdatingTransactionalId] = useState<string | null>(null);
   const [showFullNames, setShowFullNames] = useState(false);
   const dnsSectionRef = useRef<HTMLDivElement>(null);
@@ -310,6 +311,35 @@ export default function DomainsPage() {
       });
     } finally {
       setUpdatingTransactionalId(null);
+    }
+  };
+
+  const handleDownloadDkimKey = async (domain: SendingDomain) => {
+    if (downloadingDkimKeyId) return;
+    setDownloadingDkimKeyId(domain.id);
+    try {
+      const result = await apiFetch<{ domain: string; selector: string; private_key: string }>(
+        `/domains/${encodeURIComponent(domain.id)}/dkim-private-key`,
+      );
+      const blob = new Blob([result.private_key], { type: "application/x-pem-file" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${result.domain}-${result.selector}.pem`;
+      link.click();
+      URL.revokeObjectURL(url);
+      toast({
+        title: "DKIM private key downloaded",
+        description: "Store it securely on the KumoMTA host. Never commit or log this file.",
+      });
+    } catch (error) {
+      toast({
+        title: "Could not download DKIM private key",
+        description: error instanceof Error ? error.message : "The private key could not be downloaded.",
+        variant: "destructive",
+      });
+    } finally {
+      setDownloadingDkimKeyId(null);
     }
   };
 
@@ -648,6 +678,20 @@ export default function DomainsPage() {
                   </label>
 
                   {isReady ? <DomainQuotaPanel domainId={domain.id} domainName={domain.domain} /> : null}
+
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void handleDownloadDkimKey(domain);
+                    }}
+                    disabled={downloadingDkimKeyId !== null}
+                    className="mt-3 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-white text-sm font-medium text-slate-700 ring-1 ring-inset ring-slate-200 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+                    title="Available to workspace owners and admins"
+                  >
+                    <Download className="h-4 w-4" />
+                    {downloadingDkimKeyId === domain.id ? "Preparing key..." : "Download KumoMTA DKIM key"}
+                  </button>
 
                   <button
                     onClick={(e) => {
