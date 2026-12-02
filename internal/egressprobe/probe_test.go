@@ -26,6 +26,66 @@ func TestProbeFamilyUsesRequestedAddressFamily(t *testing.T) {
 	}
 }
 
+func TestProbeOneFamilyMakesAtMostOneConnectionAttempt(t *testing.T) {
+	var calls int
+	checker := NewChecker(nil, config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	checker.SetDialFn(func(network, address string, timeout time.Duration) (net.Conn, error) {
+		calls++
+		return nil, errors.New("unreachable")
+	})
+
+	checks, _ := checker.probeOneFamily("ipv4", "tcp4", []string{
+		"gmail.example:25",
+		"outlook.example:25",
+		"yahoo.example:25",
+	}, time.Second)
+	if calls != 1 || len(checks) != 1 || checks[0].Host != "gmail.example:25" {
+		t.Fatalf("probe attempts=%d checks=%v; want one attempt to the first host", calls, checks)
+	}
+}
+
+func TestProbeFamilyForCycleUsesPrimaryAndAlternateFamilies(t *testing.T) {
+	interval := 15 * time.Minute
+	firstSlot := time.Unix(0, 0)
+	nextSlot := firstSlot.Add(interval)
+	if got := probeFamilyForCycle("kumomta", nextSlot, interval); got != "ipv4" {
+		t.Fatalf("KumoMTA probe family = %q; want primary IPv4", got)
+	}
+	if got := probeFamilyForCycle("stalwart", firstSlot, interval); got != "ipv4" {
+		t.Fatalf("first Stalwart probe family = %q; want IPv4", got)
+	}
+	if got := probeFamilyForCycle("stalwart", nextSlot, interval); got != "ipv6" {
+		t.Fatalf("next Stalwart probe family = %q; want IPv6", got)
+	}
+}
+
+func TestRecentDeliveryProbeSkipOnlyAppliesToKumoMTA(t *testing.T) {
+	if !shouldSkipForRecentKumoDelivery("kumomta", true) {
+		t.Fatal("recent KumoMTA deliveries should suppress active probes")
+	}
+	if shouldSkipForRecentKumoDelivery("kumomta", false) {
+		t.Fatal("KumoMTA probes should not be suppressed without a recent delivery")
+	}
+	if shouldSkipForRecentKumoDelivery("stalwart", true) {
+		t.Fatal("Stalwart probes should not be suppressed by KumoMTA delivery events")
+	}
+}
+
+func TestProbeIntervalSurvivesProcessRestart(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	lastCheck := now.Add(-14 * time.Minute)
+	if probeIntervalElapsed(&lastCheck, now, 15*time.Minute) {
+		t.Fatal("probe interval elapsed after only 14 minutes")
+	}
+	lastCheck = now.Add(-15 * time.Minute)
+	if !probeIntervalElapsed(&lastCheck, now, 15*time.Minute) {
+		t.Fatal("probe interval did not elapse after 15 minutes")
+	}
+	if !probeIntervalElapsed(nil, now, 15*time.Minute) {
+		t.Fatal("probe should be due when no prior check exists")
+	}
+}
+
 func TestProbeFamilyRejectsInvalidConfiguredSource(t *testing.T) {
 	called := false
 	checker := NewChecker(nil, config.Config{

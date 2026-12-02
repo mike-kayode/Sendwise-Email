@@ -24,7 +24,7 @@ type HostCheck struct {
 
 type familyState struct {
 	Status              string
-	CheckedAt           time.Time
+	CheckedAt           *time.Time
 	LastOKAt            *time.Time
 	LastBlockedAt       *time.Time
 	Detail              string
@@ -40,7 +40,7 @@ type Checker struct {
 }
 
 func NewChecker(pool *pgxpool.Pool, cfg config.Config, logger *slog.Logger) *Checker {
-	return &Checker{pool: pool, cfg: cfg, logger: logger, dial: net.DialTimeout}
+	return &Checker{pool: pool, cfg: cfg, logger: logger}
 }
 
 func (c *Checker) SetDialFn(fn func(network, address string, timeout time.Duration) (net.Conn, error)) {
@@ -49,8 +49,7 @@ func (c *Checker) SetDialFn(fn func(network, address string, timeout time.Durati
 	}
 }
 
-// RunCheck probes each configured MX over IPv4 and IPv6 and returns true only
-// when both families failed during this cycle.
+// RunCheck makes at most one outbound connection attempt per cycle.
 func (c *Checker) RunCheck(ctx context.Context) bool {
 	hosts := c.cfg.DeliveryEgressCheckHosts
 	if len(hosts) == 0 {
@@ -66,36 +65,84 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 	}
 
 	now := time.Now().UTC()
-	ipv4Checks, ipv4OK := c.probeFamily("ipv4", "tcp4", hosts, timeout)
-	ipv6Checks, ipv6OK := c.probeFamily("ipv6", "tcp6", hosts, timeout)
-	ipv4, ipv6, err := c.loadPreviousStates(ctx)
+	lastCheckedAt, ipv4, ipv6, err := c.loadPreviousStates(ctx)
 	if err != nil {
 		c.logger.Warn("read previous delivery egress family health", "error", err)
-		return !ipv4OK && !ipv6OK
+		return false
 	}
 
-	ipv4 = nextFamilyState(ipv4, ipv4Checks, ipv4OK, now, "IPv4")
-	ipv6 = nextFamilyState(ipv6, ipv6Checks, ipv6OK, now, "IPv6")
+	interval := c.cfg.DeliveryEgressCheckInterval
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	recentKumoDelivery := false
+	if c.cfg.CampaignTransport == "kumomta" {
+		recent, err := c.hasRecentKumoDelivery(ctx, now.Add(-interval))
+		if err != nil {
+			c.logger.Warn("check for recent KumoMTA delivery before egress probe", "error", err)
+		} else {
+			recentKumoDelivery = shouldSkipForRecentKumoDelivery(c.cfg.CampaignTransport, recent)
+		}
+	}
+	if !recentKumoDelivery && !probeIntervalElapsed(lastCheckedAt, now, interval) {
+		c.logger.Info("skipping outbound SMTP probe because the persisted connection interval has not elapsed")
+		return false
+	}
+
+	family := "ipv4"
+	host := ""
+	label := "IPv4"
+	var checks []HostCheck
+	var reachable bool
+	if recentKumoDelivery {
+		host = "recent-kumomta-ipv4-delivery"
+		checks = []HostCheck{{
+			Family: "ipv4",
+			Host:   host,
+			OK:     true,
+			Detail: "TCP probe skipped; a recent KumoMTA delivery confirmed IPv4 egress.",
+		}}
+		reachable = true
+	} else {
+		family = probeFamilyForCycle(c.cfg.CampaignTransport, now, interval)
+		host = probeHostForCycle(hosts, now, interval)
+		network := "tcp4"
+		if family == "ipv6" {
+			network = "tcp6"
+			label = "IPv6"
+		}
+		checks, reachable = c.probeOneFamily(family, network, []string{host}, timeout)
+	}
+	if family == "ipv4" {
+		ipv4 = nextFamilyState(ipv4, checks, reachable, now, label)
+		if recentKumoDelivery {
+			ipv4.Detail = "IPv4 egress confirmed by a recent KumoMTA Delivery; TCP probe skipped."
+		}
+	} else {
+		ipv6 = nextFamilyState(ipv6, checks, reachable, now, label)
+	}
 	status := overallStatus(ipv4.Status, ipv6.Status)
+	if c.cfg.CampaignTransport == "kumomta" {
+		status = ipv4.Status
+	}
 	detail := fmt.Sprintf("IPv4 %s; IPv6 %s", ipv4.Status, ipv6.Status)
-	checks := append(append([]HostCheck(nil), ipv4Checks...), ipv6Checks...)
 	checksJSON, err := json.Marshal(checks)
 	if err != nil {
 		c.logger.Warn("marshal delivery egress checks", "error", err)
 		checksJSON = []byte("[]")
 	}
-	ipv4ChecksJSON, err := json.Marshal(ipv4Checks)
+	ipv4ChecksJSON, err := json.Marshal(ipv4.Checks)
 	if err != nil {
 		c.logger.Warn("marshal IPv4 egress checks", "error", err)
 		ipv4ChecksJSON = []byte("[]")
 	}
-	ipv6ChecksJSON, err := json.Marshal(ipv6Checks)
+	ipv6ChecksJSON, err := json.Marshal(ipv6.Checks)
 	if err != nil {
 		c.logger.Warn("marshal IPv6 egress checks", "error", err)
 		ipv6ChecksJSON = []byte("[]")
 	}
-	failures := 0
-	if status == "blocked" {
+	failures := ipv4.ConsecutiveFailures
+	if c.cfg.CampaignTransport != "kumomta" && status == "blocked" {
 		failures = min(ipv4.ConsecutiveFailures, ipv6.ConsecutiveFailures)
 	}
 
@@ -113,10 +160,10 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 			CASE WHEN $1::text IN ('ok', 'degraded') THEN $2::timestamptz ELSE NULL::timestamptz END,
 			CASE WHEN $1::text = 'blocked' THEN $2::timestamptz ELSE NULL::timestamptz END,
 			$3::text, $4::jsonb, $2::timestamptz, $5::integer, false::boolean,
-			$6::text, $2::timestamptz, $7::timestamptz, $8::timestamptz,
-			$9::text, $10::jsonb, $11::integer,
-			$12::text, $2::timestamptz, $13::timestamptz, $14::timestamptz,
-			$15::text, $16::jsonb, $17::integer
+			$6::text, $7::timestamptz, $8::timestamptz, $9::timestamptz,
+			$10::text, $11::jsonb, $12::integer,
+			$13::text, $14::timestamptz, $15::timestamptz, $16::timestamptz,
+			$17::text, $18::jsonb, $19::integer
 		)
 		ON CONFLICT (id) DO UPDATE SET
 			status = EXCLUDED.status,
@@ -144,27 +191,90 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 			ipv6_consecutive_failures = EXCLUDED.ipv6_consecutive_failures
 	`,
 		status, now, detail, string(checksJSON), failures,
-		ipv4.Status, nullableTime(ipv4.LastOKAt), nullableTime(ipv4.LastBlockedAt),
+		ipv4.Status, nullableTime(ipv4.CheckedAt), nullableTime(ipv4.LastOKAt), nullableTime(ipv4.LastBlockedAt),
 		ipv4.Detail, string(ipv4ChecksJSON), ipv4.ConsecutiveFailures,
-		ipv6.Status, nullableTime(ipv6.LastOKAt), nullableTime(ipv6.LastBlockedAt),
+		ipv6.Status, nullableTime(ipv6.CheckedAt), nullableTime(ipv6.LastOKAt), nullableTime(ipv6.LastBlockedAt),
 		ipv6.Detail, string(ipv6ChecksJSON), ipv6.ConsecutiveFailures,
 	)
 	if err != nil {
 		c.logger.Warn("persist delivery egress family health", "error", err)
-		return !ipv4OK && !ipv6OK
+		return status == "blocked"
 	}
 
 	c.logger.Info("delivery egress probe check",
 		"status", status,
 		"ipv4_status", ipv4.Status,
 		"ipv6_status", ipv6.Status,
-		"ipv4_failed", !ipv4OK,
-		"ipv6_failed", !ipv6OK,
+		"probed_family", family,
+		"probe_host", host,
+		"probe_failed", !reachable,
 		"ipv4_consecutive_failures", ipv4.ConsecutiveFailures,
 		"ipv6_consecutive_failures", ipv6.ConsecutiveFailures,
 		"detail", detail,
 	)
-	return !ipv4OK && !ipv6OK
+	return status == "blocked"
+}
+
+func (c *Checker) hasRecentKumoDelivery(ctx context.Context, since time.Time) (bool, error) {
+	var recent bool
+	// Kumo's Log Record documents egress_source; only delivery on the primary
+	// IPv4 source suppresses its probe. https://docs.kumomta.com/reference/log_record/
+	err := c.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM delivery_journey_events
+			WHERE source = 'kumomta_webhook'::text
+			  AND event_type = 'accepted_by_recipient_server'::text
+			  AND event_metadata->>'egress_source' = 'kumomta_ipv4'::text
+			  AND event_timestamp >= $1::timestamptz
+		)
+	`, since).Scan(&recent)
+	return recent, err
+}
+
+func shouldSkipForRecentKumoDelivery(transport string, recentDelivery bool) bool {
+	return transport == "kumomta" && recentDelivery
+}
+
+func probeIntervalElapsed(lastCheckedAt *time.Time, now time.Time, interval time.Duration) bool {
+	return lastCheckedAt == nil || now.Sub(*lastCheckedAt) >= interval
+}
+
+func probeFamilyForCycle(transport string, now time.Time, interval time.Duration) string {
+	if transport == "kumomta" || interval <= 0 {
+		return "ipv4"
+	}
+	seconds := int64(interval.Seconds())
+	if seconds < 1 {
+		seconds = 1
+	}
+	slot := now.Unix() / seconds
+	if slot%2 == 0 {
+		return "ipv4"
+	}
+	return "ipv6"
+}
+
+func probeHostForCycle(hosts []string, now time.Time, interval time.Duration) string {
+	if len(hosts) == 0 {
+		return ""
+	}
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	seconds := int64(interval.Seconds())
+	if seconds < 1 {
+		seconds = 1
+	}
+	slot := now.Unix() / seconds
+	return strings.TrimSpace(hosts[int(slot%int64(len(hosts)))])
+}
+
+func (c *Checker) probeOneFamily(family, network string, hosts []string, timeout time.Duration) ([]HostCheck, bool) {
+	if len(hosts) > 1 {
+		hosts = hosts[:1]
+	}
+	return c.probeFamily(family, network, hosts, timeout)
 }
 
 func (c *Checker) probeFamily(family, network string, hosts []string, timeout time.Duration) ([]HostCheck, bool) {
@@ -224,27 +334,55 @@ func (c *Checker) probeFamily(family, network string, hosts []string, timeout ti
 	return checks, anyOK
 }
 
-func (c *Checker) loadPreviousStates(ctx context.Context) (familyState, familyState, error) {
+func (c *Checker) loadPreviousStates(ctx context.Context) (*time.Time, familyState, familyState, error) {
+	var lastCheckedAt *time.Time
 	var ipv4, ipv6 familyState
+	var ipv4Checks, ipv6Checks []byte
 	err := c.pool.QueryRow(ctx, `
 		SELECT
-			ipv4_status, ipv4_last_ok_at, ipv4_last_blocked_at, ipv4_detail, ipv4_consecutive_failures,
-			ipv6_status, ipv6_last_ok_at, ipv6_last_blocked_at, ipv6_detail, ipv6_consecutive_failures
+			checked_at,
+			ipv4_status, ipv4_checked_at, ipv4_last_ok_at, ipv4_last_blocked_at,
+			ipv4_detail, ipv4_checks, ipv4_consecutive_failures,
+			ipv6_status, ipv6_checked_at, ipv6_last_ok_at, ipv6_last_blocked_at,
+			ipv6_detail, ipv6_checks, ipv6_consecutive_failures
 		FROM delivery_egress_health
 		WHERE id = 1::smallint
 	`).Scan(
-		&ipv4.Status, &ipv4.LastOKAt, &ipv4.LastBlockedAt, &ipv4.Detail, &ipv4.ConsecutiveFailures,
-		&ipv6.Status, &ipv6.LastOKAt, &ipv6.LastBlockedAt, &ipv6.Detail, &ipv6.ConsecutiveFailures,
+		&lastCheckedAt,
+		&ipv4.Status, &ipv4.CheckedAt, &ipv4.LastOKAt, &ipv4.LastBlockedAt,
+		&ipv4.Detail, &ipv4Checks, &ipv4.ConsecutiveFailures,
+		&ipv6.Status, &ipv6.CheckedAt, &ipv6.LastOKAt, &ipv6.LastBlockedAt,
+		&ipv6.Detail, &ipv6Checks, &ipv6.ConsecutiveFailures,
 	)
 	if err == pgx.ErrNoRows {
-		return familyState{Status: "unknown"}, familyState{Status: "unknown"}, nil
+		return nil, familyState{Status: "unknown", Checks: []HostCheck{}},
+			familyState{Status: "unknown", Checks: []HostCheck{}}, nil
 	}
-	return ipv4, ipv6, err
+	if err != nil {
+		return nil, familyState{}, familyState{}, err
+	}
+	if ipv4.Checks == nil {
+		ipv4.Checks = []HostCheck{}
+	}
+	if ipv6.Checks == nil {
+		ipv6.Checks = []HostCheck{}
+	}
+	if len(ipv4Checks) > 0 {
+		if err := json.Unmarshal(ipv4Checks, &ipv4.Checks); err != nil {
+			return nil, familyState{}, familyState{}, fmt.Errorf("decode IPv4 egress checks: %w", err)
+		}
+	}
+	if len(ipv6Checks) > 0 {
+		if err := json.Unmarshal(ipv6Checks, &ipv6.Checks); err != nil {
+			return nil, familyState{}, familyState{}, fmt.Errorf("decode IPv6 egress checks: %w", err)
+		}
+	}
+	return lastCheckedAt, ipv4, ipv6, nil
 }
 
 func nextFamilyState(previous familyState, checks []HostCheck, reachable bool, now time.Time, label string) familyState {
 	next := familyState{
-		CheckedAt:     now,
+		CheckedAt:     &now,
 		Checks:        checks,
 		LastOKAt:      previous.LastOKAt,
 		LastBlockedAt: previous.LastBlockedAt,
@@ -253,7 +391,7 @@ func nextFamilyState(previous familyState, checks []HostCheck, reachable bool, n
 		next.Status = "ok"
 		next.ConsecutiveFailures = 0
 		next.LastOKAt = &now
-		next.Detail = label + " outbound TCP 25 reachable on at least one configured MX."
+		next.Detail = label + " outbound TCP 25 reachable on the selected MX probe target."
 		return next
 	}
 
@@ -261,10 +399,10 @@ func nextFamilyState(previous familyState, checks []HostCheck, reachable bool, n
 	if next.ConsecutiveFailures >= 2 {
 		next.Status = "blocked"
 		next.LastBlockedAt = &now
-		next.Detail = label + " outbound TCP 25 failed for all configured MX hosts on two consecutive checks."
+		next.Detail = label + " outbound TCP 25 failed on the selected MX probe target on two consecutive checks."
 	} else {
 		next.Status = "unknown"
-		next.Detail = label + " outbound TCP 25 failed for all configured MX hosts; awaiting confirmation."
+		next.Detail = label + " outbound TCP 25 failed on the selected MX probe target; awaiting confirmation."
 	}
 	return next
 }

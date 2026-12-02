@@ -182,12 +182,12 @@ export default function DashboardPage() {
               ? "The configured campaign delivery address family is blocked. New campaign sends are paused until it recovers."
               : data.egress_health.status === "blocked"
               ? data.egress_health.gate_enabled
-                ? "IPv4 and IPv6 outbound port 25 are blocked. New campaign sends are paused until the configured delivery path recovers."
-                : "IPv4 and IPv6 outbound port 25 are blocked. The sending gate is disabled, so campaigns are not paused."
+                ? "The primary outbound port 25 path is blocked. New campaign sends are paused until it recovers."
+                : "The primary outbound port 25 path is blocked. The sending gate is disabled, so campaigns are not paused."
               : data.egress_health.detail || "Outbound SMTP port 25 connectivity check status."}
           </p>
           <div className="mt-2 grid gap-1 text-xs sm:grid-cols-2">
-            {(["ipv6", "ipv4"] as const).map((family) => {
+            {(["ipv4", "ipv6"] as const).map((family) => {
               const status = data.egress_health?.families?.[family];
               return (
                 <p key={family}>

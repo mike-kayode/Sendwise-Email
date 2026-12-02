@@ -85,11 +85,17 @@ func (s *Server) loadDeliveryEgressHealth(ctx context.Context) (*egressHealthRes
 	if len(ipv6Checks) == 0 {
 		ipv6Checks = []byte("[]")
 	}
+	if string(ipv4Checks) == "null" {
+		ipv4Checks = []byte("[]")
+	}
+	if string(ipv6Checks) == "null" {
+		ipv6Checks = []byte("[]")
+	}
 	ipv4.Checks = json.RawMessage(ipv4Checks)
 	ipv6.Checks = json.RawMessage(ipv6Checks)
 	interval := s.cfg.DeliveryEgressCheckInterval
 	if interval <= 0 {
-		interval = 5 * time.Minute
+		interval = 15 * time.Minute
 	}
 	staleAfter := 3 * interval
 	markStale := func(family *egressFamilyResponse) {
@@ -102,9 +108,12 @@ func (s *Server) loadDeliveryEgressHealth(ctx context.Context) (*egressHealthRes
 	markStale(&ipv6)
 	resp.Families = map[string]egressFamilyResponse{"ipv4": ipv4, "ipv6": ipv6}
 	resp.Status = aggregateEgressStatus(ipv4.Status, ipv6.Status)
+	if s.cfg.CampaignTransport == "kumomta" {
+		resp.Status = ipv4.Status
+	}
 	if s.cfg.DeliveryEgressGateEnabled {
 		if s.cfg.CampaignTransport == "kumomta" {
-			resp.SendingPaused = ipv6.Status == "blocked"
+			resp.SendingPaused = ipv4.Status == "blocked"
 		} else {
 			resp.SendingPaused = resp.Status == "blocked"
 		}

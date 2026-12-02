@@ -42,6 +42,9 @@ func TestLoadDevelopmentDefaults(t *testing.T) {
 	if cfg.CampaignTransport != "stalwart" || cfg.KumoMaxConcurrency != 10 {
 		t.Fatalf("campaign transport defaults = %q / %d", cfg.CampaignTransport, cfg.KumoMaxConcurrency)
 	}
+	if cfg.DeliveryEgressCheckInterval != 15*time.Minute {
+		t.Fatalf("DeliveryEgressCheckInterval = %s, want 15m", cfg.DeliveryEgressCheckInterval)
+	}
 }
 
 func TestLoadKumoTransportConfiguration(t *testing.T) {
@@ -56,6 +59,14 @@ func TestLoadKumoTransportConfiguration(t *testing.T) {
 	}
 	if cfg.CampaignTransport != "kumomta" || cfg.KumoInjectToken != "injection-secret-with-at-least-32-characters" || cfg.KumoMaxConcurrency != 6 {
 		t.Fatalf("KumoMTA configuration = %+v", cfg)
+	}
+}
+
+func TestLoadRejectsEgressProbeIntervalBelowConnectionBudget(t *testing.T) {
+	if _, err := load(configLookup(map[string]string{
+		"DELIVERY_EGRESS_CHECK_INTERVAL": "14m",
+	})); err == nil {
+		t.Fatal("load accepted an egress probe interval shorter than 15m")
 	}
 }
 

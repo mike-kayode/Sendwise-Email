@@ -6,11 +6,39 @@ The worker reaches injection at `https://host.docker.internal:8000/api/inject/v1
 
 ## Host egress addresses
 
-Add a dedicated global IPv6 address to `eth0` using the host's network configuration before starting KumoMTA. Set `KUMOMTA_EGRESS_IPV6_SOURCE` to that exact IPv6 literal. Set `KUMOMTA_EGRESS_IPV4_SOURCE` to the dedicated IPv4 source address when the host has one. KumoMTA binds outgoing connections to the configured source address; the IPv6 source is required.
+Configure the dedicated IPv4 source on `eth0` and set `KUMOMTA_EGRESS_IPV4_SOURCE` to that
+address. IPv4 is the primary path and is required when KumoMTA is enabled. IPv6 is optional: leave
+`KUMOMTA_EGRESS_IPV6_SOURCE` empty to run IPv4-only. If configured, KumoMTA uses IPv4 for MX
+hosts with IPv4 addresses and IPv6 only when the recipient MX has no IPv4 address. The Kumo policy
+binds each path to its configured source and uses the matching `Ipv4Only` or `Ipv6Only` lookup
+strategy. DNS lookup errors fail the queue configuration instead of silently selecting a different
+family.
 
-KumoMTA resolves the recipient domain's MX hosts and their A/AAAA records. Any MX AAAA result selects the IPv6-only source pool; the IPv4-only pool is selected only when every resolved MX host has no AAAA address. DNS resolution errors fail the queue configuration instead of being treated as proof that IPv4 fallback is appropriate. The IPv4 source is capped at four source selections per minute, with a burst of one. The worker's warm-up, daily, and per-domain limits remain in force; KumoMTA's provider shaping is an additional conservative cap, not permission to increase those limits.
+The measured Hostinger limit is about five new outbound port-25 connections per minute total on
+this IP; one IPv4 SMTP connection carried 20 Gmail messages in six seconds without issue. The
+shaping defaults keep per-provider connection counts at one or two, reuse connections for up to
+100 deliveries, and start Gmail, Yahoo, Outlook, and other-provider message rates at one message
+per second. The `max_message_rate` values in `shaping.toml` are the warm-up knob; increase them
+gradually only after reviewing delivery, deferral, bounce, and complaint results. Sendwise's
+existing warm-up, daily quota, recipient-domain limits, and concurrency controls remain in force.
 
-The bundled egress probe uses `tcp4` and `tcp6` from host networking and binds each check to the configured KumoMTA source address for that family. It writes each family's status to `delivery_egress_health` and changes a family to blocked after two failed five-minute checks. A successful check recovers that family immediately. The KumoMTA campaign gate uses the IPv6 status because IPv6 is the primary configured path; Stalwart uses the aggregate status and pauses only when both families are blocked. Stale readings fail open after three intervals. The dashboard exposes both family states and the last-check times.
+KumoMTA's documented [`additional_connection_limits`](https://docs.kumomta.com/reference/kumo/make_egress_path/additional_connection_limits/)
+can enforce a shared maximum of two simultaneous outbound connections across destination sites.
+Its documented [`max_connection_rate`](https://docs.kumomta.com/reference/kumo/make_egress_path/max_connection_rate/),
+however, is scoped to a source/destination-site pair, so the shaping default of three per minute is
+**not** a hard aggregate cap across all distinct MX sites. The current KumoMTA policy API does not
+expose a documented global connection-creation rate limiter. Do not treat the per-site rate as
+proof of a global three-per-minute ceiling; a strict aggregate cap would need a separate host-level
+enforcement design.
+
+The egress probe makes at most one TCP connection per check, runs every 15 minutes by default, and
+rotates its target among the configured MX hosts. KumoMTA checks IPv4 because that is its primary
+path; Stalwart alternates the probe family so its existing aggregate gate can still confirm both
+families. The probe skips its TCP connection while a successful KumoMTA Delivery event occurred
+within the last interval. Two consecutive failures of a probed family mark it blocked; one success
+recovers it. The KumoMTA gate uses the IPv4 status. Stalwart uses the aggregate status and pauses
+only when both family checks are blocked. Readings older than three intervals are unknown and
+fail-open; the dashboard exposes the family statuses and check times.
 
 ## Secrets and DKIM
 
@@ -38,7 +66,7 @@ Configure `.env` with:
 - `CAMPAIGN_TRANSPORT=kumomta`
 - `KUMOMTA_INJECT_URL=https://host.docker.internal:8000/api/inject/v1`
 - `KUMOMTA_INJECT_TOKEN` and `KUMOMTA_WEBHOOK_SECRET` (matching the mounted secret files)
-- `KUMOMTA_EGRESS_IPV6_SOURCE` and, when IPv4 fallback is enabled, `KUMOMTA_EGRESS_IPV4_SOURCE`
+- `KUMOMTA_EGRESS_IPV4_SOURCE` and optionally `KUMOMTA_EGRESS_IPV6_SOURCE`
 - `KUMOMTA_DKIM_CONFIG_FILE` and `KUMOMTA_DKIM_DIR` if using non-default paths
 
 The KumoMTA Compose overlay publishes the API webhook only on host loopback port 18080 and moves
@@ -51,4 +79,4 @@ scripts/check-env.sh --no-local
 scripts/deploy.sh
 ```
 
-For metrics, include the `observability` profile when starting the project. Verify that the KumoMTA metrics target is UP, both egress-family readings are fresh, and a test message has a DKIM signature matching the DNS record before switching campaign traffic.
+For metrics, include the `observability` profile when starting the project. Verify that the KumoMTA metrics target is UP, the IPv4 egress reading is fresh, and a test message has a DKIM signature matching the DNS record before switching campaign traffic.

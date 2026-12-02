@@ -122,22 +122,13 @@ case "$campaign_transport" in
         exit 1
       }
     fi
-    [[ "${KUMOMTA_EGRESS_IPV6_SOURCE:-}" =~ ^[0-9A-Fa-f:]+$ && "${KUMOMTA_EGRESS_IPV6_SOURCE:-}" == *:* ]] || {
-      echo "KUMOMTA_EGRESS_IPV6_SOURCE must be an IPv6 literal" >&2
+    [[ "${KUMOMTA_EGRESS_IPV4_SOURCE:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || {
+      echo "KUMOMTA_EGRESS_IPV4_SOURCE must be an IPv4 literal" >&2
       exit 1
     }
-    ipv4_fallback="${KUMOMTA_IPV4_FALLBACK_ENABLED:-true}"
-    case "$(printf '%s' "$ipv4_fallback" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
-      true|1|yes|on) ;;
-      false|0|no|off) ipv4_fallback=false ;;
-      *)
-        echo "KUMOMTA_IPV4_FALLBACK_ENABLED must be true or false" >&2
-        exit 1
-        ;;
-    esac
-    if [ "$ipv4_fallback" != "false" ]; then
-      [[ "${KUMOMTA_EGRESS_IPV4_SOURCE:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || {
-        echo "KUMOMTA_EGRESS_IPV4_SOURCE must be an IPv4 literal when fallback is enabled" >&2
+    if [ -n "${KUMOMTA_EGRESS_IPV6_SOURCE:-}" ]; then
+      [[ "${KUMOMTA_EGRESS_IPV6_SOURCE:-}" =~ ^[0-9A-Fa-f:]+$ && "${KUMOMTA_EGRESS_IPV6_SOURCE:-}" == *:* ]] || {
+        echo "KUMOMTA_EGRESS_IPV6_SOURCE must be an IPv6 literal when configured" >&2
         exit 1
       }
     fi

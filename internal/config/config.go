@@ -165,9 +165,12 @@ func load(lookup func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	deliveryJourneyLegacyBounceDomains := splitCSV(strings.ToLower(getenv(lookup, "DELIVERY_JOURNEY_LEGACY_BOUNCE_DOMAINS", "")))
-	deliveryEgressCheckInterval, err := getenvDuration(lookup, "DELIVERY_EGRESS_CHECK_INTERVAL", 5*time.Minute)
+	deliveryEgressCheckInterval, err := getenvDuration(lookup, "DELIVERY_EGRESS_CHECK_INTERVAL", 15*time.Minute)
 	if err != nil {
 		return Config{}, err
+	}
+	if deliveryEgressCheckInterval < 15*time.Minute {
+		return Config{}, fmt.Errorf("DELIVERY_EGRESS_CHECK_INTERVAL must be at least 15m to respect the outbound SMTP connection budget")
 	}
 	deliveryEgressCheckTimeout, err := getenvDuration(lookup, "DELIVERY_EGRESS_CHECK_TIMEOUT", 5*time.Second)
 	if err != nil {

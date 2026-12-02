@@ -90,31 +90,44 @@ endpoint exposes Prometheus text format per the
 
 ### Configure the outbound addresses
 
-Before enabling KumoMTA, obtain a dedicated, globally-routed IPv6 source address and its prefix
-and route requirements from the hosting provider. Configure that address persistently on `eth0`
-using the host's network manager, then set `KUMOMTA_EGRESS_IPV6_SOURCE` to the exact address
-assigned to the interface. Do not copy a sample/documentation address or assume that a transient
-`ip addr add` survives reboot. The repository cannot verify the provider's IPv6 allocation,
-prefix, route, or reverse-DNS controls.
-
-If IPv4 fallback is enabled, assign/configure its dedicated source address and set
-`KUMOMTA_EGRESS_IPV4_SOURCE`; the Kumo policy limits fallback source selection to four messages per
-minute with a burst of one. `KUMOMTA_IPV4_FALLBACK_ENABLED=false` disables that path. Kumo resolves
-recipient MX records and their addresses: any resolved MX AAAA selects the IPv6-only egress path;
-the IPv4-only path is used only when every resolved MX lacks AAAA. DNS failures fail the routing
-configuration rather than silently selecting the IPv4 path. These behaviors use Kumo's
+Configure the dedicated IPv4 source on `eth0` and set `KUMOMTA_EGRESS_IPV4_SOURCE` to that
+address. IPv4 is the primary path and is required when KumoMTA is enabled. IPv6 is optional: leave
+`KUMOMTA_EGRESS_IPV6_SOURCE` empty to run IPv4-only. If configured, KumoMTA uses IPv4 for MX
+hosts with IPv4 addresses and IPv6 only when the recipient MX has no IPv4 address. Configure any
+IPv6 address persistently with the host's network manager; do not assume a transient
+`ip addr add` survives reboot. The repository cannot verify provider allocation, prefix, route, or
+reverse-DNS controls. These behaviors use Kumo's
 [`lookup_mx`](https://docs.kumomta.com/reference/kumo.dns/lookup_mx/),
 [`lookup_addr`](https://docs.kumomta.com/reference/kumo.dns/lookup_addr/), and
 [`ip_lookup_strategy`](https://docs.kumomta.com/reference/kumo/make_egress_path/ip_lookup_strategy/)
 APIs.
 
-The egress probe binds its IPv4 and IPv6 checks to the configured KumoMTA source addresses. Each
-family becomes `blocked` after two failed five-minute checks and recovers after one success; a
-reading older than three intervals is `unknown` and fails open. With
-`CAMPAIGN_TRANSPORT=kumomta`, only a fresh blocked IPv6 reading pauses campaign dispatch. The
-throttled IPv4 fallback remains available for recipients whose MX has no IPv6. Stalwart uses the
-aggregate status and is paused only when both family checks are blocked. The dashboard identifies a
-blocked configured path separately from a disabled gate.
+Hostinger's measured limit is about five new outbound port-25 connections per minute total on
+this IP; one IPv4 SMTP connection carried 20 Gmail messages in six seconds without issue. The Kumo
+shaping defaults keep per-provider connection counts at one or two, reuse connections for up to
+100 deliveries, and start Gmail, Yahoo, Outlook, and other-provider message rates at one message
+per second. The `max_message_rate` values in `infrastructure/kumomta/shaping.toml` are the warm-up
+knob; increase them gradually only after reviewing delivery, deferral, bounce, and complaint
+results. Sendwise's warm-up, daily quota, recipient-domain limits, and concurrency controls remain
+in force.
+
+The policy applies a shared maximum of two simultaneous outbound connections across destination
+sites using [`additional_connection_limits`](https://docs.kumomta.com/reference/kumo/make_egress_path/additional_connection_limits/).
+Kumo's documented [`max_connection_rate`](https://docs.kumomta.com/reference/kumo/make_egress_path/max_connection_rate/)
+is scoped to a source/destination-site pair, so the
+default of three per minute is **not** a hard aggregate cap across all distinct MX sites. The
+current documented Kumo policy API does not provide a global connection-creation rate limiter.
+Do not treat this per-site rate as proof of a global three-per-minute ceiling; a strict aggregate
+cap would need a separate host-level enforcement design.
+
+The egress probe makes at most one TCP connection per check, runs every 15 minutes by default, and
+rotates its target among the configured MX hosts. KumoMTA checks IPv4 because that is its primary
+path; Stalwart alternates the probe family so its existing aggregate gate can confirm both
+families. The probe skips its TCP connection while a successful Delivery event from the
+`kumomta_ipv4` source was recorded within the last interval. Two consecutive failures of a probed
+family mark it blocked; one success recovers it. The KumoMTA gate uses the IPv4 status. Stalwart
+uses the aggregate status and pauses only when both family checks are blocked. Readings older than
+three intervals are unknown and fail-open.
 
 The probe writes directly to the application's PostgreSQL database and is deployed on this same
 host. The separate-send-node procedure below is not currently supported by the egress gate: a probe
@@ -128,10 +141,10 @@ For each sending/envelope domain, publish:
 
 - An AAAA record for the send hostname (for example `send1.<your-domain>`) pointing to the
   provider-assigned IPv6 source. Publish an A record only if the host has a stable IPv4 source.
-- A matching PTR for the IPv6 address (and IPv4 fallback address, if used), arranged with the
+- A matching PTR for the IPv4 source and optional IPv6 source, arranged with the
   hosting provider. Forward and reverse names should be consistent.
-- SPF authorizing the actual KumoMTA source addresses: include `ip6:<assigned-address>` and, only
-  when using the fallback, `ip4:<assigned-address>`. Merge these mechanisms into the existing SPF
+- SPF authorizing the actual KumoMTA source addresses: include `ip4:<assigned-address>` and
+  `ip6:<assigned-address>` only when IPv6 is configured. Merge these mechanisms into the existing SPF
   record; do not publish multiple SPF records.
 - The DKIM TXT record shown in Sendwise's Domains page for the domain's selector and public key.
   Securely download the corresponding private key as an owner/admin and import it on the host with
@@ -142,14 +155,15 @@ For each sending/envelope domain, publish:
 KumoMTA's DKIM setup follows the official
 [DKIM guide](https://docs.kumomta.com/userguide/configuration/dkim/). Its shaping file uses the
 community [traffic-shaping helper format](https://docs.kumomta.com/userguide/trafficshaping/shapingfiles/):
-default delivery is capped at two messages/second and Google, Yahoo, and Outlook at one message per
-second, alongside low connection limits. These are conservative ceilings, not warm-up targets.
-Sendwise's existing warm-up, daily quota, recipient-domain rates, and concurrency controls remain
-authoritative; do not raise them just because KumoMTA is available.
+default and Google, Yahoo, and Outlook delivery are capped at one message/second, alongside low
+connection limits and up to 100 deliveries per connection. Treat `max_message_rate` as the
+provider warm-up knob and increase gradually after reviewing delivery, deferral, bounce, and
+complaint results. Sendwise's existing warm-up, daily quota, recipient-domain rates, and concurrency
+controls remain authoritative; do not raise them just because KumoMTA is available.
 
 To cut over, configure the addresses, DNS, secrets, TLS certificate, and DKIM keys first. Confirm
-that the KumoMTA container is running, its authenticated metrics target is healthy, and both
-family readings are fresh. Send a low-volume canary from a verified domain and inspect the
+that the KumoMTA container is running, its authenticated metrics target is healthy, and the IPv4
+egress reading is fresh. Send a low-volume canary from a verified domain and inspect the
 append-only recipient journey for Reception and Delivery events before increasing volume. The
 injection endpoint's `envelope_sender`, `content`, `recipients`, `metadata`, and `template_dialect`
 fields follow the official [HTTP injection API](https://docs.kumomta.com/reference/http/kumod/api_inject_v1_post/)
@@ -168,9 +182,10 @@ per-campaign transport routing.
 
 ### IPv6 outage / separate send-node fallback
 
-If the provider disables or destabilizes IPv6, keep campaign sending paused while deciding whether
-the rate-limited IPv4 fallback is adequate. If not, provision a separate send node with working
-outbound port 25 and a dedicated IPv6 address, then configure its persistent interface, PTR, A/AAAA,
+If the provider disables or destabilizes optional IPv6, KumoMTA continues on its primary IPv4 path.
+If the IPv4 path is constrained, keep campaign sending paused and provision a separate send node
+with verified outbound port 25 and a dedicated IPv4 address (plus IPv6 if available), then configure
+its persistent interface, PTR, A/AAAA,
 SPF, firewall, and WireGuard path to the application host. Bind KumoMTA's HTTP listener only to its
 WireGuard address, set `KUMOMTA_INJECT_HOSTNAME` to the TLS certificate name and point
 `KUMOMTA_INJECT_URL` at that private address. Set `KUMOMTA_WEBHOOK_URL` to the application's
@@ -545,7 +560,7 @@ signal; it does not fabricate a terminal outcome.
 ### Outbound SMTP egress health
 
 The `egress-probe` service checks outbound TCP port 25 connectivity every
-`DELIVERY_EGRESS_CHECK_INTERVAL` (default `5m`, timeout
+`DELIVERY_EGRESS_CHECK_INTERVAL` (default `15m`, timeout
 `DELIVERY_EGRESS_CHECK_TIMEOUT`, default `5s`) to the hosts in
 `DELIVERY_EGRESS_CHECK_HOSTS` (comma-separated `host:port`, default
 `gmail-smtp-in.l.google.com:25,outlook-com.olc.protection.outlook.com:25,mta5.am0.yahoodns.net:25`).
@@ -556,12 +571,15 @@ NAT. The worker never probes or pauses sending based on its own container
 network; it only reads `delivery_egress_health` for metrics and the optional
 sending gate.
 
-Hysteresis prevents flapping: status becomes `blocked` only after 2 consecutive
-confirmed failed cycles, becomes `ok` after 1 successful cycle, and is `blocked`
-only when all configured probe hosts fail. In bridge mode the probe's
+Hysteresis prevents flapping: a family becomes `blocked` only after 2 consecutive failed checks
+of its selected MX target and recovers after 1 successful check. The probe rotates through the
+configured targets but opens only one connection per cycle. When `CAMPAIGN_TRANSPORT=kumomta`,
+the probe skips the TCP connection if a successful Delivery event from `kumomta_ipv4` occurred
+within the preceding interval; that delivery refreshes the IPv4 health reading without opening a
+new connection. In bridge mode the probe's
 confirmation state is persisted in `delivery_egress_health`
 (`consecutive_failures`, `unconfirmed_failure`). The probe stays running after
-failures and checks again at the configured interval (normally 5 minutes); it
+failures and checks again at the configured interval (normally 15 minutes); it
 does not restart-loop while outbound SMTP is blocked.
 `scripts/sync-stalwart-certs.sh` restarts `egress-probe` after restarting
 Stalwart.

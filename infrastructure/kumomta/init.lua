@@ -27,28 +27,39 @@ end
 
 local inject_token = read_secret('/run/secrets/kumomta_inject_token')
 local webhook_secret = read_secret('/run/secrets/kumomta_webhook_secret')
-local ipv6_source = required_env('KUMOMTA_EGRESS_IPV6_SOURCE')
-local ipv4_source = os.getenv('KUMOMTA_EGRESS_IPV4_SOURCE') or ''
-local ipv4_fallback_enabled =
-  (os.getenv('KUMOMTA_IPV4_FALLBACK_ENABLED') or 'true'):lower() == 'true'
+local ipv4_source = required_env('KUMOMTA_EGRESS_IPV4_SOURCE')
+local ipv6_source = os.getenv('KUMOMTA_EGRESS_IPV6_SOURCE') or ''
 local webhook_url = required_env('KUMOMTA_WEBHOOK_URL')
 local dkim_config = required_env('KUMOMTA_DKIM_CONFIG')
 local tls_certificate = required_env('KUMOMTA_INJECT_TLS_CERT_FILE')
 local tls_private_key = required_env('KUMOMTA_INJECT_TLS_KEY_FILE')
 local shaping_path = '/opt/kumomta/etc/policy/shaping.toml'
 
-if not ipv6_source:find(':', 1, true) then
-  error('KUMOMTA_EGRESS_IPV6_SOURCE must be an IPv6 literal')
-end
-if ipv4_source ~= '' and ipv4_source:find(':', 1, true) then
-  error('KUMOMTA_EGRESS_IPV4_SOURCE must be an IPv4 literal')
+local function is_ipv4(value)
+  if not value:match('^%d+%.%d+%.%d+%.%d+$') then
+    return false
+  end
+  local count = 0
+  for octet in value:gmatch('[^.]+') do
+    local number = tonumber(octet)
+    if not number or number < 0 or number > 255 or number % 1 ~= 0 then
+      return false
+    end
+    count = count + 1
+  end
+  return count == 4
 end
 
-local sources = {
-  kumomta_ipv6 = ipv6_source,
-}
-if ipv4_source ~= '' then
-  sources.kumomta_ipv4 = ipv4_source
+if not is_ipv4(ipv4_source) then
+  error('KUMOMTA_EGRESS_IPV4_SOURCE must be an IPv4 literal')
+end
+if ipv6_source ~= '' and not ipv6_source:find(':', 1, true) then
+  error('KUMOMTA_EGRESS_IPV6_SOURCE must be an IPv6 literal when configured')
+end
+
+local sources = { kumomta_ipv4 = ipv4_source }
+if ipv6_source ~= '' then
+  sources.kumomta_ipv6 = ipv6_source
 end
 
 local dkim_signer = dkim_sign:setup { dkim_config }
@@ -100,13 +111,13 @@ kumo.on('get_egress_source', function(source_name)
 end)
 
 kumo.on('get_egress_pool', function(pool_name)
-  if pool_name == 'kumomta_ipv6_pool' then
+  if pool_name == 'kumomta_ipv6_pool' and ipv6_source ~= '' then
     return kumo.make_egress_pool {
       name = pool_name,
       entries = { { name = 'kumomta_ipv6' } },
     }
   end
-  if pool_name == 'kumomta_ipv4_pool' and ipv4_fallback_enabled and ipv4_source ~= '' then
+  if pool_name == 'kumomta_ipv4_pool' then
     return kumo.make_egress_pool {
       name = pool_name,
       entries = { { name = 'kumomta_ipv4' } },
@@ -115,7 +126,7 @@ kumo.on('get_egress_pool', function(pool_name)
   error('requested KumoMTA egress pool is not configured')
 end)
 
-local function recipient_has_ipv6_mx(target_domain)
+local function recipient_has_ip_family_mx(target_domain, family)
   local mx = kumo.dns.lookup_mx(target_domain)
   if #mx.hosts == 0 then
     error('recipient domain has no resolvable MX hosts')
@@ -126,7 +137,8 @@ local function recipient_has_ipv6_mx(target_domain)
       error('recipient MX address lookup returned no addresses')
     end
     for _, address in ipairs(addresses) do
-      if address:find(':', 1, true) then
+      local is_ipv6 = address:find(':', 1, true) ~= nil
+      if (family == 'ipv6' and is_ipv6) or (family == 'ipv4' and not is_ipv6) then
         return true
       end
     end
@@ -150,12 +162,12 @@ kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
     target_domain = domain
   end
   local pool
-  if recipient_has_ipv6_mx(target_domain) then
-    pool = 'kumomta_ipv6_pool'
-  elseif ipv4_fallback_enabled and ipv4_source ~= '' then
+  if recipient_has_ip_family_mx(target_domain, 'ipv4') then
     pool = 'kumomta_ipv4_pool'
+  elseif ipv6_source ~= '' and recipient_has_ip_family_mx(target_domain, 'ipv6') then
+    pool = 'kumomta_ipv6_pool'
   else
-    error('recipient MX has no IPv6 address and the IPv4 fallback is unavailable')
+    error('recipient MX has no address in a configured KumoMTA egress family')
   end
   return kumo.make_queue_config {
     egress_pool = pool,
@@ -168,13 +180,11 @@ kumo.on('get_egress_path_config', function(domain, egress_source, site_name)
   local params = get_shaping_config(domain, egress_source, site_name, true)
   params.ip_lookup_strategy =
     egress_source == 'kumomta_ipv6' and 'Ipv6Only' or 'Ipv4Only'
-  if egress_source == 'kumomta_ipv4' then
-    -- This cross-site source-selection limit caps the IPv4 fallback globally.
-    -- https://docs.kumomta.com/reference/kumo/make_egress_path/additional_source_selection_rates/
-    params.additional_source_selection_rates = params.additional_source_selection_rates or {}
-    params.additional_source_selection_rates['sendwise-ipv4-fallback'] =
-      '4/min,max_burst=1'
-  end
+  -- This caps simultaneous connections across all destination sites. Kumo's
+  -- max_connection_rate remains scoped to each source/destination site pair.
+  -- https://docs.kumomta.com/reference/kumo/make_egress_path/additional_connection_limits/
+  params.additional_connection_limits = params.additional_connection_limits or {}
+  params.additional_connection_limits['sendwise-global-connections'] = 2
   return kumo.make_egress_path(params)
 end)
 

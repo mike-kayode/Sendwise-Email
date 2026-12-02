@@ -648,7 +648,7 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 			"Outbound SMTP egress blocked: "+reason, nil, nil, nil)
 		delay := w.cfg.DeliveryEgressCheckInterval
 		if delay <= 0 {
-			delay = 5 * time.Minute
+			delay = 15 * time.Minute
 		}
 		return 0, w.deferWithoutAge(ctx, row, delay, "outbound SMTP egress blocked")
 	}
@@ -1859,7 +1859,7 @@ func (w *Worker) schedulerLoop(ctx context.Context) {
 	defer journeyTicker.Stop()
 	egressInterval := w.cfg.DeliveryEgressCheckInterval
 	if egressInterval <= 0 {
-		egressInterval = 5 * time.Minute
+		egressInterval = 15 * time.Minute
 	}
 	egressTicker := time.NewTicker(egressInterval)
 	defer egressTicker.Stop()
@@ -1958,7 +1958,7 @@ func (w *Worker) refreshDeliveryEgressHealthMetrics(ctx context.Context) {
 	}
 	interval := w.cfg.DeliveryEgressCheckInterval
 	if interval <= 0 {
-		interval = 5 * time.Minute
+		interval = 15 * time.Minute
 	}
 	if status == "blocked" && time.Since(checkedAt) <= 3*interval {
 		observability.DeliveryEgressBlocked.Set(1)
@@ -1996,15 +1996,15 @@ func (w *Worker) deliveryEgressBlocked(ctx context.Context) (bool, string) {
 	if !w.cfg.DeliveryEgressGateEnabled {
 		return false, ""
 	}
-	var status, detail, ipv6Status, ipv6Detail string
+	var status, detail, ipv4Status, ipv4Detail string
 	var checkedAt time.Time
-	var ipv6CheckedAt *time.Time
+	var ipv4CheckedAt *time.Time
 	err := w.pool.QueryRow(ctx, `
 		SELECT status, COALESCE(detail, ''), checked_at,
-		       ipv6_status, COALESCE(ipv6_detail, ''), ipv6_checked_at
+		       ipv4_status, COALESCE(ipv4_detail, ''), ipv4_checked_at
 		FROM delivery_egress_health
 		WHERE id = 1::smallint
-	`).Scan(&status, &detail, &checkedAt, &ipv6Status, &ipv6Detail, &ipv6CheckedAt)
+	`).Scan(&status, &detail, &checkedAt, &ipv4Status, &ipv4Detail, &ipv4CheckedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, ""
@@ -2014,23 +2014,23 @@ func (w *Worker) deliveryEgressBlocked(ctx context.Context) (bool, string) {
 	}
 	interval := w.cfg.DeliveryEgressCheckInterval
 	if interval <= 0 {
-		interval = 5 * time.Minute
+		interval = 15 * time.Minute
 	}
 	if w.cfg.CampaignTransport == "kumomta" {
-		if ipv6CheckedAt == nil || time.Since(*ipv6CheckedAt) > 3*interval {
+		if ipv4CheckedAt == nil || time.Since(*ipv4CheckedAt) > 3*interval {
 			return false, ""
 		}
-		return egressStatusBlocks(w.cfg.CampaignTransport, status, ipv6Status), ipv6Detail
+		return egressStatusBlocks(w.cfg.CampaignTransport, status, ipv4Status), ipv4Detail
 	}
 	if time.Since(checkedAt) > 3*interval {
 		return false, ""
 	}
-	return egressStatusBlocks(w.cfg.CampaignTransport, status, ipv6Status), detail
+	return egressStatusBlocks(w.cfg.CampaignTransport, status, ipv4Status), detail
 }
 
-func egressStatusBlocks(campaignTransport, aggregateStatus, ipv6Status string) bool {
+func egressStatusBlocks(campaignTransport, aggregateStatus, ipv4Status string) bool {
 	if campaignTransport == "kumomta" {
-		return ipv6Status == "blocked"
+		return ipv4Status == "blocked"
 	}
 	return aggregateStatus == "blocked"
 }

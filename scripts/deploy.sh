@@ -456,7 +456,7 @@ parse_duration_seconds() {
 
 egress_probe_smoke_check() {
   local gate_enabled="${DELIVERY_EGRESS_GATE_ENABLED:-true}"
-  local interval_raw="${DELIVERY_EGRESS_CHECK_INTERVAL:-5m}"
+  local interval_raw="${DELIVERY_EGRESS_CHECK_INTERVAL:-15m}"
   local interval_seconds max_wait initial checked_at deadline now
   if [ "${SKIP_OUTBOUND_SMTP_CHECK:-false}" = "true" ]; then
     log "  skip egress-probe-health (SKIP_OUTBOUND_SMTP_CHECK=true)"
@@ -464,7 +464,7 @@ egress_probe_smoke_check() {
   fi
   interval_seconds="$(parse_duration_seconds "$interval_raw")"
   if [ "$interval_seconds" -lt 1 ] 2>/dev/null; then
-    interval_seconds=300
+    interval_seconds=900
   fi
   max_wait=$((interval_seconds * 2))
   if [ "$max_wait" -gt 600 ]; then
