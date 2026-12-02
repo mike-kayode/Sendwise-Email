@@ -3251,6 +3251,111 @@ func TestDomainsIntegration(t *testing.T) {
 	assertStatus(t, w, http.StatusNotFound)
 }
 
+func TestRotateSendingDomainDKIMKey(t *testing.T) {
+	if integrationPool == nil {
+		t.Skip("no database available")
+	}
+	owner := seedIntegrationUser(
+		t, "rotate-dkim-owner@example.com", "rotate-dkim-password", "DKIM Owner", "DKIM Rotation Workspace",
+	)
+	server := newIntegrationServer(t)
+	domainName := "rotate-" + strings.ReplaceAll(uuid.NewString(), "-", "") + ".example.test"
+
+	createdResponse := doRequest(t, server, http.MethodPost, "/api/v1/domains",
+		`{"domain":"`+domainName+`"}`, owner.AccessToken)
+	assertStatus(t, createdResponse, http.StatusCreated)
+	var created sendingDomain
+	if err := json.Unmarshal(createdResponse.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created sending domain: %v", err)
+	}
+	if created.DKIMSelector == "" || created.DKIMPublicKey == "" {
+		t.Fatalf("created domain has no DKIM key: %+v", created)
+	}
+
+	oldDownload := doRequest(t, server, http.MethodGet,
+		"/api/v1/domains/"+created.ID+"/dkim-private-key", "", owner.AccessToken)
+	assertStatus(t, oldDownload, http.StatusOK)
+	var oldKey struct {
+		Selector   string `json:"selector"`
+		PrivateKey string `json:"private_key"`
+	}
+	if err := json.Unmarshal(oldDownload.Body.Bytes(), &oldKey); err != nil {
+		t.Fatalf("decode original DKIM key response: %v", err)
+	}
+
+	authorToken := integrationToken(t, owner.Organization.ID, auth.RoleAuthor)
+	unauthorized := doRequest(t, server, http.MethodPost,
+		"/api/v1/domains/"+created.ID+"/dkim/rotate", "", authorToken)
+	assertStatus(t, unauthorized, http.StatusForbidden)
+
+	rotatedResponse := doRequest(t, server, http.MethodPost,
+		"/api/v1/domains/"+created.ID+"/dkim/rotate", "", owner.AccessToken)
+	assertStatus(t, rotatedResponse, http.StatusOK)
+	var rotated struct {
+		Domain     sendingDomain `json:"domain"`
+		DNSRecords []dnsRecord   `json:"dns_records"`
+	}
+	if err := json.Unmarshal(rotatedResponse.Body.Bytes(), &rotated); err != nil {
+		t.Fatalf("decode rotated DKIM response: %v", err)
+	}
+	if rotated.Domain.DKIMSelector == oldKey.Selector ||
+		rotated.Domain.DKIMSelector == created.DKIMSelector ||
+		rotated.Domain.DKIMStatus != "pending" ||
+		rotated.Domain.Status != "pending" {
+		t.Fatalf("rotation did not install a new unverified DKIM key: %+v", rotated.Domain)
+	}
+	newPublicKey, err := parseDkimPublicKey(rotated.Domain.DKIMPublicKey)
+	if err != nil {
+		t.Fatalf("parse rotated DKIM public key: %v", err)
+	}
+	if newPublicKey.N.BitLen() != 2048 || normalizeDkimKey(created.DKIMPublicKey) == normalizeDkimKey(rotated.Domain.DKIMPublicKey) {
+		t.Fatal("rotation must create a distinct 2048-bit RSA key")
+	}
+
+	newRecordFound, oldRecordFound := false, false
+	for _, record := range rotated.DNSRecords {
+		switch record.Name {
+		case rotated.Domain.DKIMSelector + "._domainkey." + domainName:
+			newRecordFound = record.Value == dkimRecordValue(rotated.Domain.DKIMPublicKey) && record.Status == "pending"
+		case created.DKIMSelector + "._domainkey." + domainName:
+			oldRecordFound = record.Value == dkimRecordValue(created.DKIMPublicKey) &&
+				record.Status == "remove_after_rotation"
+		}
+	}
+	if !newRecordFound || !oldRecordFound {
+		t.Fatalf("rotation DNS records do not show the new selector and old removal record: %+v", rotated.DNSRecords)
+	}
+
+	newDownload := doRequest(t, server, http.MethodGet,
+		"/api/v1/domains/"+created.ID+"/dkim-private-key", "", owner.AccessToken)
+	assertStatus(t, newDownload, http.StatusOK)
+	var servedKey struct {
+		Selector   string `json:"selector"`
+		PrivateKey string `json:"private_key"`
+	}
+	if err := json.Unmarshal(newDownload.Body.Bytes(), &servedKey); err != nil {
+		t.Fatalf("decode rotated DKIM key download: %v", err)
+	}
+	if servedKey.Selector != rotated.Domain.DKIMSelector || servedKey.PrivateKey == "" ||
+		servedKey.PrivateKey == oldKey.PrivateKey {
+		t.Fatal("DKIM private-key route did not serve only the newly rotated key")
+	}
+
+	dnsResponse := doRequest(t, server, http.MethodGet,
+		"/api/v1/domains/"+created.ID+"/dns-records", "", owner.AccessToken)
+	assertStatus(t, dnsResponse, http.StatusOK)
+	var dnsResult struct {
+		DNSRecords []dnsRecord `json:"dns_records"`
+	}
+	if err := json.Unmarshal(dnsResponse.Body.Bytes(), &dnsResult); err != nil {
+		t.Fatalf("decode updated DKIM DNS records: %v", err)
+	}
+	if len(dnsResult.DNSRecords) != len(rotated.DNSRecords) {
+		t.Fatalf("DNS records endpoint has %d records after rotation; rotation response had %d",
+			len(dnsResult.DNSRecords), len(rotated.DNSRecords))
+	}
+}
+
 func TestDeleteSendingDomainRemovesRelatedRecords(t *testing.T) {
 	if integrationPool == nil {
 		t.Skip("no database available")

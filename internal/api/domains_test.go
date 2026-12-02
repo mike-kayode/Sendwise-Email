@@ -525,6 +525,7 @@ func TestGenerateDKIMKeyPairUses2048BitRSAAndEncryptedPrivateKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	publicDER, err := base64.StdEncoding.DecodeString(publicKey)
 	if err != nil {
 		t.Fatalf("decode public key: %v", err)
@@ -553,5 +554,20 @@ func TestGenerateDKIMKeyPairUses2048BitRSAAndEncryptedPrivateKey(t *testing.T) {
 	}
 	if strings.Contains(encryptedPrivateKey, "PRIVATE KEY") {
 		t.Fatal("encrypted private key contains plaintext PEM")
+	}
+}
+
+func TestNextDKIMSelectorUsesUnusedDateBasedSelector(t *testing.T) {
+	now := time.Date(2026, time.December, 2, 10, 0, 0, 0, time.FixedZone("local", 3600))
+	domain := &sendingDomain{
+		DKIMSelector: "mail",
+		PreviousDKIMKeys: []previousDKIMKey{
+			{Selector: "s20261202"},
+			{Selector: "s202612022"},
+		},
+	}
+
+	if got, want := nextDKIMSelector(now, domain), "s202612023"; got != want {
+		t.Fatalf("nextDKIMSelector() = %q, want %q", got, want)
 	}
 }

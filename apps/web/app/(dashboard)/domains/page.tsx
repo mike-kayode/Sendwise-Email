@@ -202,6 +202,7 @@ export default function DomainsPage() {
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [downloadingDkimKeyId, setDownloadingDkimKeyId] = useState<string | null>(null);
+  const [rotatingDkimKeyId, setRotatingDkimKeyId] = useState<string | null>(null);
   const [updatingTransactionalId, setUpdatingTransactionalId] = useState<string | null>(null);
   const [showFullNames, setShowFullNames] = useState(false);
   const dnsSectionRef = useRef<HTMLDivElement>(null);
@@ -340,6 +341,38 @@ export default function DomainsPage() {
       });
     } finally {
       setDownloadingDkimKeyId(null);
+    }
+  };
+
+  const handleRotateDkimKey = async (domain: SendingDomain) => {
+    if (rotatingDkimKeyId) return;
+    if (!window.confirm(
+      `Rotate the DKIM key for ${domain.domain}? Publish the new TXT record before verifying. Keep the old selector record until the new key verifies.`,
+    )) return;
+
+    setRotatingDkimKeyId(domain.id);
+    try {
+      const result = await apiFetch<{
+        domain: SendingDomain;
+        dns_records: DomainDNSRecord[];
+      }>(`/domains/${encodeURIComponent(domain.id)}/dkim/rotate`, { method: "POST" });
+      setSelectedDomainId(domain.id);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["domains"] }),
+        queryClient.invalidateQueries({ queryKey: ["domain-dns-records"] }),
+      ]);
+      toast({
+        title: "DKIM key rotated",
+        description: `Publish the TXT record for ${result.domain.dkim_selector}._domainkey.${domain.domain}, then verify the domain. Keep the old selector record until verification passes.`,
+      });
+    } catch (error) {
+      toast({
+        title: "Could not rotate DKIM key",
+        description: error instanceof Error ? error.message : "The DKIM key could not be rotated.",
+        variant: "destructive",
+      });
+    } finally {
+      setRotatingDkimKeyId(null);
     }
   };
 
@@ -629,6 +662,11 @@ export default function DomainsPage() {
                       <StatusBadge status={domain.status} />
                     )}
                   </p>
+                  {domain.dkim_selector ? (
+                    <p className="mt-1 text-xs text-slate-500">
+                      DKIM selector: <span className="font-mono text-slate-700">{domain.dkim_selector}</span>
+                    </p>
+                  ) : null}
 
                   <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-100 pt-3 text-xs">
                     {[
@@ -685,12 +723,30 @@ export default function DomainsPage() {
                       event.stopPropagation();
                       void handleDownloadDkimKey(domain);
                     }}
-                    disabled={downloadingDkimKeyId !== null}
+                    disabled={downloadingDkimKeyId !== null || rotatingDkimKeyId !== null}
                     className="mt-3 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-white text-sm font-medium text-slate-700 ring-1 ring-inset ring-slate-200 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
                     title="Available to workspace owners and admins"
                   >
                     <Download className="h-4 w-4" />
                     {downloadingDkimKeyId === domain.id ? "Preparing key..." : "Download KumoMTA DKIM key"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void handleRotateDkimKey(domain);
+                    }}
+                    disabled={
+                      rotatingDkimKeyId !== null ||
+                      downloadingDkimKeyId !== null ||
+                      verifyingId === domain.id
+                    }
+                    className="mt-2 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-amber-50 text-sm font-medium text-amber-800 ring-1 ring-inset ring-amber-200 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
+                    title="Available to workspace owners and admins"
+                  >
+                    <RefreshCw className={`h-4 w-4 ${rotatingDkimKeyId === domain.id ? "animate-spin" : ""}`} />
+                    {rotatingDkimKeyId === domain.id ? "Rotating key..." : "Rotate DKIM key"}
                   </button>
 
                   <button

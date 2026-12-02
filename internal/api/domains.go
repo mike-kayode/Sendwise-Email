@@ -30,40 +30,51 @@ const domainColumns = `
 	id, organization_id, domain, status, dkim_selector, COALESCE(dkim_public_key, '') AS dkim_public_key, verification_token,
 	spf_status, dkim_status, dmarc_status, verification_status, last_checked_at, verified_at, created_at,
 	COALESCE(dns_check_details, '{}'::jsonb) AS dns_check_details,
-	owner_conflict, stalwart_authenticated, warmup_profile, transactional_enabled
+	owner_conflict, stalwart_authenticated, warmup_profile, transactional_enabled,
+	COALESCE(dkim_previous_keys, '[]'::jsonb) AS dkim_previous_keys
 `
 
+type previousDKIMKey struct {
+	Selector  string `json:"selector"`
+	PublicKey string `json:"public_key"`
+}
+
 type sendingDomain struct {
-	ID                    string          `json:"id"`
-	OrganizationID        string          `json:"-"`
-	Domain                string          `json:"domain"`
-	Status                string          `json:"status"`
-	DKIMSelector          string          `json:"dkim_selector"`
-	DKIMPublicKey         string          `json:"dkim_public_key,omitempty"`
-	VerificationToken     string          `json:"-"`
-	SPFStatus             string          `json:"spf_status"`
-	DKIMStatus            string          `json:"dkim_status"`
-	DMARCStatus           string          `json:"dmarc_status"`
-	VerificationStatus    string          `json:"verification_status"`
-	LastCheckedAt         *time.Time      `json:"last_checked_at"`
-	VerifiedAt            *time.Time      `json:"verified_at"`
-	CreatedAt             time.Time       `json:"created_at"`
-	DNSCheckDetails       json.RawMessage `json:"dns_check_details"`
-	OwnerConflict         bool            `json:"owner_conflict"`
-	StalwartAuthenticated bool            `json:"stalwart_authenticated"`
-	WarmupProfile         string          `json:"warmup_profile"`
-	TransactionalEnabled  bool            `json:"transactional_enabled"`
+	ID                    string            `json:"id"`
+	OrganizationID        string            `json:"-"`
+	Domain                string            `json:"domain"`
+	Status                string            `json:"status"`
+	DKIMSelector          string            `json:"dkim_selector"`
+	DKIMPublicKey         string            `json:"dkim_public_key,omitempty"`
+	VerificationToken     string            `json:"-"`
+	SPFStatus             string            `json:"spf_status"`
+	DKIMStatus            string            `json:"dkim_status"`
+	DMARCStatus           string            `json:"dmarc_status"`
+	VerificationStatus    string            `json:"verification_status"`
+	LastCheckedAt         *time.Time        `json:"last_checked_at"`
+	VerifiedAt            *time.Time        `json:"verified_at"`
+	CreatedAt             time.Time         `json:"created_at"`
+	DNSCheckDetails       json.RawMessage   `json:"dns_check_details"`
+	OwnerConflict         bool              `json:"owner_conflict"`
+	StalwartAuthenticated bool              `json:"stalwart_authenticated"`
+	WarmupProfile         string            `json:"warmup_profile"`
+	TransactionalEnabled  bool              `json:"transactional_enabled"`
+	PreviousDKIMKeys      []previousDKIMKey `json:"-"`
 }
 
 func scanDomain(row pgx.Row) (*sendingDomain, error) {
 	var d sendingDomain
+	var previousDKIMKeys json.RawMessage
 	if err := row.Scan(
 		&d.ID, &d.OrganizationID, &d.Domain, &d.Status, &d.DKIMSelector, &d.DKIMPublicKey, &d.VerificationToken,
 		&d.SPFStatus, &d.DKIMStatus, &d.DMARCStatus, &d.VerificationStatus,
 		&d.LastCheckedAt, &d.VerifiedAt, &d.CreatedAt, &d.DNSCheckDetails, &d.OwnerConflict,
-		&d.StalwartAuthenticated, &d.WarmupProfile, &d.TransactionalEnabled,
+		&d.StalwartAuthenticated, &d.WarmupProfile, &d.TransactionalEnabled, &previousDKIMKeys,
 	); err != nil {
 		return nil, err
+	}
+	if err := json.Unmarshal(previousDKIMKeys, &d.PreviousDKIMKeys); err != nil {
+		return nil, fmt.Errorf("decode previous DKIM keys: %w", err)
 	}
 	return &d, nil
 }
@@ -170,6 +181,24 @@ func decryptDKIMPrivateKey(dkimEncryptionKey string, encryptedPrivateKey string)
 	return delivery.DecryptDKIMPrivateKey(dkimEncryptionKey, encryptedPrivateKey)
 }
 
+func nextDKIMSelector(now time.Time, domain *sendingDomain) string {
+	used := map[string]struct{}{domain.DKIMSelector: {}}
+	for _, previous := range domain.PreviousDKIMKeys {
+		used[previous.Selector] = struct{}{}
+	}
+
+	base := "s" + now.UTC().Format("20060102")
+	for suffix := 1; ; suffix++ {
+		candidate := base
+		if suffix > 1 {
+			candidate += fmt.Sprint(suffix)
+		}
+		if _, exists := used[candidate]; !exists {
+			return candidate
+		}
+	}
+}
+
 func (s *Server) createDomain(w http.ResponseWriter, r *http.Request) {
 	var input domainInput
 	if err := httpx.Decode(w, r, &input); err != nil {
@@ -212,6 +241,88 @@ func (s *Server) createDomain(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.JSON(w, http.StatusCreated, d)
+}
+
+func (s *Server) rotateDomainDKIMKey(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := uuid.Parse(id); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid_domain_id", "The sending domain ID is invalid.")
+		return
+	}
+	if s.cfg.DKIMEncryptionKey == "" {
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "The DKIM encryption key is not configured.")
+		return
+	}
+
+	ctx := r.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		s.logger.Error("begin sending-domain DKIM rotation", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not rotate the sending-domain DKIM key.")
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	domain, err := scanDomain(tx.QueryRow(ctx, `
+		SELECT `+domainColumns+`
+		FROM sending_domains
+		WHERE id = $1::uuid AND organization_id = $2::uuid
+		FOR UPDATE
+	`, id, s.organizationID(r)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		httpx.Error(w, http.StatusNotFound, "domain_not_found", "The sending domain could not be found.")
+		return
+	}
+	if err != nil {
+		s.logger.Error("load sending domain for DKIM rotation", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not load the sending domain.")
+		return
+	}
+
+	publicKey, encryptedPrivateKey, err := generateDKIMKeyPair(s.cfg.DKIMEncryptionKey)
+	if err != nil {
+		s.logger.Error("generate rotated DKIM keypair", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not generate the rotated DKIM key.")
+		return
+	}
+	selector := nextDKIMSelector(time.Now(), domain)
+	updated, err := scanDomain(tx.QueryRow(ctx, `
+		UPDATE sending_domains
+		SET dkim_previous_keys = CASE
+		        WHEN COALESCE(dkim_public_key, '') <> '' AND COALESCE(dkim_selector, '') <> ''
+		        THEN COALESCE(dkim_previous_keys, '[]'::jsonb) ||
+		             jsonb_build_array(jsonb_build_object('selector', dkim_selector, 'public_key', dkim_public_key))
+		        ELSE COALESCE(dkim_previous_keys, '[]'::jsonb)
+		    END,
+		    dkim_selector = $3,
+		    dkim_public_key = $4,
+		    dkim_private_key = $5,
+		    status = 'pending',
+		    dkim_status = 'pending',
+		    stalwart_authenticated = false,
+		    dns_check_details = COALESCE(dns_check_details, '{}'::jsonb) - 'dkim',
+		    last_checked_at = NULL,
+		    verified_at = NULL,
+		    updated_at = now()
+		WHERE id = $1::uuid AND organization_id = $2::uuid
+		RETURNING `+domainColumns,
+		id, s.organizationID(r), selector, publicKey, encryptedPrivateKey,
+	))
+	if err != nil {
+		s.logger.Error("save rotated sending-domain DKIM key", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not save the rotated DKIM key.")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		s.logger.Error("commit sending-domain DKIM rotation", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not save the rotated DKIM key.")
+		return
+	}
+
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"domain":      updated,
+		"dns_records": dnsRecordsFor(*updated, updated.VerificationStatus, s.cfg.TrackingBaseURL, s.cfg.SPFInclude),
+	})
 }
 
 func (s *Server) deleteDomain(w http.ResponseWriter, r *http.Request) {
@@ -713,6 +824,21 @@ func dnsRecordsFor(d sendingDomain, verification string, trackingBase, spfInclud
 			Resolvers:   mxRecord.Resolvers,
 			LastChecked: mxRecord.LastChecked,
 		},
+	}
+
+	for _, previous := range d.PreviousDKIMKeys {
+		value := dkimRecordValue(previous.PublicKey)
+		if value == "" {
+			continue
+		}
+		records = append(records, dnsRecord{
+			Type:    "TXT",
+			Name:    previous.Selector + "._domainkey." + d.Domain,
+			Value:   value,
+			TTL:     "300",
+			Purpose: "Old DKIM selector. Remove after the new selector has been verified.",
+			Status:  "remove_after_rotation",
+		})
 	}
 
 	if host := trackingHostname(trackingBase); host != "" {

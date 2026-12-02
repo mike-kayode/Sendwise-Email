@@ -360,6 +360,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /api/v1/domains/{id}", protect(s.deleteDomain, domainManagers...))
 	mux.Handle("PUT /api/v1/domains/{id}/transactional", protect(s.setDomainTransactionalEnabled, domainManagers...))
 	mux.Handle("GET /api/v1/domains/{id}/dkim-private-key", protect(s.downloadDomainDKIMPrivateKey, domainManagers...))
+	mux.Handle("POST /api/v1/domains/{id}/dkim/rotate", protect(s.rotateDomainDKIMKey, domainManagers...))
 	mux.Handle("POST /api/v1/domains/{id}/verify", protect(s.verifyDomain, domainManagers...))
 	mux.Handle("POST /api/v1/domains/{id}/providers/{provider}", protect(s.configureDomainProvider, domainManagers...))
 	mux.Handle("POST /api/v1/domains/{id}/providers/{provider}/verify", protect(s.verifyDomainProvider, domainManagers...))
