@@ -28,6 +28,11 @@ services:
       SMTP_ADDR: host.docker.internal:587
       SMTP_HOST: ${STALWART_HOSTNAME:?Set STALWART_HOSTNAME}
       STALWART_MANAGEMENT_URL: http://host.docker.internal:18081
+      KUMOMTA_INJECT_URL: ${KUMOMTA_INJECT_URL:-https://host.docker.internal:8000/api/inject/v1}
+      KUMOMTA_INJECT_TOKEN: ${KUMOMTA_INJECT_TOKEN:-}
+      KUMOMTA_INJECT_CA_FILE: ${KUMOMTA_INJECT_CA_FILE:-}
+      KUMOMTA_EGRESS_IPV4_SOURCE: ${KUMOMTA_EGRESS_IPV4_SOURCE:-}
+      KUMOMTA_EGRESS_IPV6_SOURCE: ${KUMOMTA_EGRESS_IPV6_SOURCE:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -42,6 +47,9 @@ services:
       SMTP_HOST: ${STALWART_HOSTNAME:?Set STALWART_HOSTNAME}
       STALWART_MANAGEMENT_URL: http://host.docker.internal:18081
       KUMOMTA_INJECT_URL: ${KUMOMTA_INJECT_URL:-https://host.docker.internal:8000/api/inject/v1}
+      KUMOMTA_WEBHOOK_SECRET: ${KUMOMTA_WEBHOOK_SECRET:-}
+      KUMOMTA_EGRESS_IPV4_SOURCE: ${KUMOMTA_EGRESS_IPV4_SOURCE:-}
+      KUMOMTA_EGRESS_IPV6_SOURCE: ${KUMOMTA_EGRESS_IPV6_SOURCE:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
