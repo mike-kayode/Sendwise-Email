@@ -90,12 +90,13 @@ func main() {
 	defer smtpPool.Close()
 	var transport delivery.Provider = smtpPool
 	if cfg.CampaignTransport == "kumomta" {
-		kumoTransport, err := delivery.NewKumoTransportWithCA(
+		kumoTransport, err := delivery.NewKumoTransportWithCAAndLogger(
 			cfg.KumoInjectURL,
 			cfg.KumoInjectToken,
 			cfg.KumoMaxConcurrency,
 			delivery.NewKumoSubmissionLedger(pool),
 			cfg.KumoInjectCAFile,
+			logger,
 		)
 		if err != nil {
 			logger.Error("configure KumoMTA transport", "error", err)

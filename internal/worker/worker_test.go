@@ -2,12 +2,15 @@ package worker
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/khayode/email-platform/internal/campaigns"
 	"github.com/khayode/email-platform/internal/config"
+	"github.com/khayode/email-platform/internal/delivery"
 	"golang.org/x/time/rate"
 )
 
@@ -66,6 +69,30 @@ func TestEgressGateUsesConfiguredDeliveryFamily(t *testing.T) {
 	}
 	if !egressStatusBlocks("stalwart", "blocked", "blocked") {
 		t.Fatal("Stalwart gate did not block when both families were blocked")
+	}
+}
+
+func TestKumoCampaignRequiresDKIMBeforeInjection(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "dkim_data.toml")
+	if err := os.WriteFile(configPath, []byte("[domain.\"news.example.test\"]\nselector = \"mail\"\n"), 0600); err != nil {
+		t.Fatalf("write KumoMTA DKIM selector config: %v", err)
+	}
+
+	err := requireDKIMForCampaignTransport("kumomta", "news@example.test", nil, configPath)
+	if err == nil || !delivery.IsTerminal(err) || !strings.Contains(err.Error(), "news@example.test") {
+		t.Fatalf("KumoMTA DKIM pre-check error = %v, want terminal error naming sender", err)
+	}
+	config := &delivery.DKIMConfig{Domain: "news.example.test", Selector: "mail"}
+	if err := requireDKIMForCampaignTransport("kumomta", "news@example.test", config, configPath); err != nil {
+		t.Fatalf("KumoMTA DKIM pre-check rejected configured domain: %v", err)
+	}
+	if err := requireDKIMForCampaignTransport("kumomta", "news@example.test", &delivery.DKIMConfig{
+		Domain: "other.example.test", Selector: "mail",
+	}, configPath); err == nil || !delivery.IsTerminal(err) {
+		t.Fatalf("KumoMTA DKIM pre-check error = %v, want terminal error for missing TOML domain", err)
+	}
+	if err := requireDKIMForCampaignTransport("stalwart", "news@example.test", nil, ""); err != nil {
+		t.Fatalf("Stalwart should retain optional DKIM behavior, got %v", err)
 	}
 }
 

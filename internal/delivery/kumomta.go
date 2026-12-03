@@ -11,9 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptrace"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -22,6 +25,17 @@ import (
 )
 
 const kumoMessageIDPrefix = "kumo:"
+
+const (
+	maxKumoResponseBytes      = 1 << 20
+	maxKumoResponseLogBytes   = 500
+	maxKumoFailureReasonRunes = 300
+)
+
+var (
+	kumoSensitiveFieldPattern = regexp.MustCompile(`(?i)(["']?(?:authorization|password|token|secret|api[_-]?key|private[_-]?key|credential)["']?\s*:\s*["']?)[^"'\s,}]+`)
+	kumoAuthValuePattern      = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*`)
+)
 
 type KumoSubmissionLedger interface {
 	Reserve(ctx context.Context, jobID, payloadHash string) (bool, error)
@@ -110,11 +124,19 @@ type KumoTransport struct {
 	client   *http.Client
 	ledger   KumoSubmissionLedger
 	slots    chan struct{}
+	logger   *slog.Logger
 }
 
 func NewKumoTransport(endpoint, token string, maxConcurrency int, ledger KumoSubmissionLedger) *KumoTransport {
+	return NewKumoTransportWithLogger(endpoint, token, maxConcurrency, ledger, nil)
+}
+
+func NewKumoTransportWithLogger(endpoint, token string, maxConcurrency int, ledger KumoSubmissionLedger, logger *slog.Logger) *KumoTransport {
 	if maxConcurrency < 1 {
 		maxConcurrency = 1
+	}
+	if logger == nil {
+		logger = slog.Default()
 	}
 	return &KumoTransport{
 		endpoint: endpoint,
@@ -127,11 +149,16 @@ func NewKumoTransport(endpoint, token string, maxConcurrency int, ledger KumoSub
 		},
 		ledger: ledger,
 		slots:  make(chan struct{}, maxConcurrency),
+		logger: logger,
 	}
 }
 
 func NewKumoTransportWithCA(endpoint, token string, maxConcurrency int, ledger KumoSubmissionLedger, caFile string) (*KumoTransport, error) {
-	transport := NewKumoTransport(endpoint, token, maxConcurrency, ledger)
+	return NewKumoTransportWithCAAndLogger(endpoint, token, maxConcurrency, ledger, caFile, nil)
+}
+
+func NewKumoTransportWithCAAndLogger(endpoint, token string, maxConcurrency int, ledger KumoSubmissionLedger, caFile string, logger *slog.Logger) (*KumoTransport, error) {
+	transport := NewKumoTransportWithLogger(endpoint, token, maxConcurrency, ledger, logger)
 	if strings.TrimSpace(caFile) == "" {
 		return transport, nil
 	}
@@ -166,8 +193,10 @@ type kumoInjectRecipient struct {
 }
 
 type kumoInjectResponse struct {
-	SuccessCount int `json:"success_count"`
-	FailCount    int `json:"fail_count"`
+	SuccessCount     int             `json:"success_count"`
+	FailCount        int             `json:"fail_count"`
+	FailedRecipients json.RawMessage `json:"failed_recipients"`
+	Errors           json.RawMessage `json:"errors"`
 }
 
 func (t *KumoTransport) Send(ctx context.Context, message Message) (*Result, error) {
@@ -282,7 +311,10 @@ func (t *KumoTransport) Send(ctx context.Context, message Message) (*Result, err
 	}
 	defer response.Body.Close()
 
+	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, maxKumoResponseBytes))
+
 	if response.StatusCode == http.StatusTooManyRequests {
+		t.logRejectedInjection(message.DeliveryJobID, response.StatusCode, responseBody)
 		if err := t.setState(ctx, message.DeliveryJobID, "retryable"); err != nil {
 			return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
 		}
@@ -296,6 +328,7 @@ func (t *KumoTransport) Send(ctx context.Context, message Message) (*Result, err
 		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		t.logRejectedInjection(message.DeliveryJobID, response.StatusCode, responseBody)
 		_ = t.setState(ctx, message.DeliveryJobID, "rejected")
 		return nil, &TerminalError{Err: &ProviderError{
 			StatusCode: response.StatusCode,
@@ -303,18 +336,123 @@ func (t *KumoTransport) Send(ctx context.Context, message Message) (*Result, err
 		}}
 	}
 
+	if readErr != nil {
+		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
+	}
 	var result kumoInjectResponse
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result); err != nil {
+	if err := json.Unmarshal(responseBody, &result); err != nil {
 		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
 	}
 	if result.SuccessCount != 1 || result.FailCount != 0 {
+		t.logRejectedInjection(message.DeliveryJobID, response.StatusCode, responseBody)
 		_ = t.setState(ctx, message.DeliveryJobID, "rejected")
-		return nil, &TerminalError{Err: errors.New("KumoMTA did not accept the recipient")}
+		reason := failureReason(result, t.token)
+		if reason == "" {
+			reason = "KumoMTA did not accept the recipient"
+		} else {
+			reason = "KumoMTA did not accept the recipient: " + reason
+		}
+		return nil, &TerminalError{Err: errors.New(reason)}
 	}
 	if err := t.setState(ctx, message.DeliveryJobID, "accepted"); err != nil {
 		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
 	}
 	return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
+}
+
+func (t *KumoTransport) logRejectedInjection(jobID string, status int, body []byte) {
+	if len(body) > maxKumoResponseLogBytes {
+		body = body[:maxKumoResponseLogBytes]
+	}
+	body = []byte(t.sanitizeResponseText(string(body)))
+	if len(body) > maxKumoResponseLogBytes {
+		body = body[:maxKumoResponseLogBytes]
+	}
+	t.logger.Error("KumoMTA rejected injection",
+		"job_id", jobID,
+		"http_status", status,
+		"response_body", string(body),
+	)
+}
+
+func failureReason(result kumoInjectResponse, token string) string {
+	var details []string
+	collectFailureDetails(result.FailedRecipients, true, &details)
+	collectFailureDetails(result.Errors, true, &details)
+
+	seen := make(map[string]struct{}, len(details))
+	reasons := make([]string, 0, len(details))
+	for _, detail := range details {
+		detail = strings.TrimSpace(sanitizeKumoResponseText(detail, token))
+		if detail == "" {
+			continue
+		}
+		if _, exists := seen[detail]; exists {
+			continue
+		}
+		seen[detail] = struct{}{}
+		reasons = append(reasons, detail)
+	}
+	return truncateRunes(strings.Join(reasons, "; "), maxKumoFailureReasonRunes)
+}
+
+func collectFailureDetails(raw json.RawMessage, includeStrings bool, details *[]string) {
+	if len(raw) == 0 {
+		return
+	}
+	var value any
+	if json.Unmarshal(raw, &value) == nil {
+		collectKumoFailureDetails(value, includeStrings, details)
+	}
+}
+
+func collectKumoFailureDetails(value any, includeString bool, details *[]string) {
+	switch typed := value.(type) {
+	case string:
+		if includeString {
+			*details = append(*details, typed)
+		}
+	case []any:
+		for _, item := range typed {
+			collectKumoFailureDetails(item, includeString, details)
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			switch strings.ToLower(key) {
+			case "error", "errors", "message", "reason", "detail", "description", "error_message", "error_detail", "failure_reason":
+				collectKumoFailureDetails(typed[key], true, details)
+			case "email", "recipient", "address", "id":
+				continue
+			default:
+				collectKumoFailureDetails(typed[key], strings.Contains(key, "@"), details)
+			}
+		}
+	}
+}
+
+func (t *KumoTransport) sanitizeResponseText(value string) string {
+	return sanitizeKumoResponseText(value, t.token)
+}
+
+func sanitizeKumoResponseText(value, token string) string {
+	if token != "" {
+		value = strings.ReplaceAll(value, token, "[REDACTED]")
+	}
+	value = kumoSensitiveFieldPattern.ReplaceAllString(value, `${1}[REDACTED]`)
+	return kumoAuthValuePattern.ReplaceAllString(value, "[REDACTED]")
+}
+
+func truncateRunes(value string, max int) string {
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
+	}
+	return string(runes[:max])
 }
 
 func (t *KumoTransport) setState(ctx context.Context, jobID, state string) error {

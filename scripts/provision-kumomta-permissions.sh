@@ -36,12 +36,14 @@ done
   exit 1
 }
 
-for path in "$token_file" "$webhook_file" "$key_file" "$dkim_config"; do
+for path in "$token_file" "$webhook_file" "$key_file"; do
   chown 999:999 "$path"
   chmod 600 "$path"
 done
 chown 999:999 "$cert_file"
 chmod 644 "$cert_file"
+chown 999:999 "$dkim_config"
+chmod 644 "$dkim_config"
 
 chown 999:999 "$dkim_dir"
 find "$dkim_dir" -type d -exec chown 999:999 {} +

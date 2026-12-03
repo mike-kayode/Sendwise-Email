@@ -642,6 +642,14 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 	if err != nil {
 		return w.handleSendFailure(ctx, row, fmt.Errorf("load dkim signing key: %w", err))
 	}
+	if err := requireDKIMForCampaignTransport(
+		w.cfg.CampaignTransport,
+		row.SenderEmail,
+		message.DKIM,
+		w.cfg.KumoDKIMConfigFile,
+	); err != nil {
+		return 0, w.failJob(ctx, row, err)
+	}
 
 	if blocked, reason := w.deliveryEgressBlocked(ctx); blocked {
 		w.recordJourneyEvent(ctx, row, "deferred_by_sendwise", "sendwise",

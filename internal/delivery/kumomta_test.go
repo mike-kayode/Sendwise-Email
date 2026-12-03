@@ -1,12 +1,14 @@
 package delivery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -122,6 +124,91 @@ func TestKumoTransportInjectsPerRecipientEnvelopeAndMetadata(t *testing.T) {
 	}
 	if result == nil || !result.Accepted || result.MessageID != "kumo:job-1" {
 		t.Fatalf("Send() result = %+v", result)
+	}
+}
+
+func TestKumoTransportIncludesFailureDetailsAndLogsSanitizedResponse(t *testing.T) {
+	const secret = "kumomta-injection-secret"
+	const requestMarker = "never-log-this-request-body"
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	responseBody := fmt.Sprintf(
+		`{"success_count":0,"fail_count":1,"failed_recipients":[{"email":"one@example.test","error":"DKIM key missing; token=%s"}],"errors":[]}`,
+		secret,
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, responseBody)
+	}))
+	defer server.Close()
+
+	transport := NewKumoTransportWithLogger(server.URL+"/api/inject/v1", secret, 1, newMemoryKumoLedger(), logger)
+	message := validKumoMessage()
+	message.Text = requestMarker
+	_, err := transport.Send(context.Background(), message)
+	if !IsTerminal(err) {
+		t.Fatalf("Send() error = %T %v, want terminal", err, err)
+	}
+	if !strings.Contains(err.Error(), "DKIM key missing") {
+		t.Fatalf("Send() error = %v, want response failure detail", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatal("terminal error exposed the injection token")
+	}
+	logOutput := logs.String()
+	if !strings.Contains(logOutput, `"http_status":200`) ||
+		!strings.Contains(logOutput, `"response_body":`) ||
+		!strings.Contains(logOutput, "DKIM key missing") {
+		t.Fatalf("rejection log missing HTTP status or response body: %s", logOutput)
+	}
+	if strings.Contains(logOutput, secret) || strings.Contains(logOutput, requestMarker) {
+		t.Fatal("rejection log exposed the injection token or request body")
+	}
+}
+
+func TestKumoTransportTruncatesFailureReasonTo300Characters(t *testing.T) {
+	longReason := strings.Repeat("x", 400)
+	responseBody := fmt.Sprintf(
+		`{"success_count":0,"fail_count":1,"errors":[{"message":%q}]}`,
+		longReason,
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, responseBody)
+	}))
+	defer server.Close()
+
+	transport := NewKumoTransportWithLogger(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	_, err := transport.Send(context.Background(), validKumoMessage())
+	if !IsTerminal(err) {
+		t.Fatalf("Send() error = %T %v, want terminal", err, err)
+	}
+	prefix := "KumoMTA did not accept the recipient: "
+	reason := strings.TrimPrefix(err.Error(), prefix)
+	if len([]rune(reason)) != maxKumoFailureReasonRunes {
+		t.Fatalf("failure detail length = %d runes, want %d", len([]rune(reason)), maxKumoFailureReasonRunes)
+	}
+}
+
+func TestKumoRejectedInjectionLogContainsOnlyFirst500ResponseBytes(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	transport := NewKumoTransportWithLogger("", "", 1, nil, logger)
+	responseBody := strings.Repeat("x", maxKumoResponseLogBytes+200)
+
+	transport.logRejectedInjection("job-1", http.StatusBadRequest, []byte(responseBody))
+
+	var logRecord struct {
+		Status       int    `json:"http_status"`
+		ResponseBody string `json:"response_body"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &logRecord); err != nil {
+		t.Fatalf("decode rejection log: %v", err)
+	}
+	if logRecord.Status != http.StatusBadRequest {
+		t.Fatalf("logged status = %d, want %d", logRecord.Status, http.StatusBadRequest)
+	}
+	if len(logRecord.ResponseBody) != maxKumoResponseLogBytes || logRecord.ResponseBody != responseBody[:maxKumoResponseLogBytes] {
+		t.Fatalf("logged response body = %d bytes, want first %d bytes", len(logRecord.ResponseBody), maxKumoResponseLogBytes)
 	}
 }
 

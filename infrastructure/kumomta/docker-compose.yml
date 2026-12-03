@@ -55,8 +55,11 @@ services:
     environment:
       KUMOMTA_INJECT_CA_FILE: /run/secrets/kumomta_inject_cert
       KUMOMTA_INJECT_URL: ${KUMOMTA_INJECT_URL:-https://host.docker.internal:8000/api/inject/v1}
+      KUMOMTA_DKIM_CONFIG_FILE: /run/kumomta/dkim_data.toml
     secrets:
       - kumomta_inject_cert
+    volumes:
+      - ${KUMOMTA_DKIM_CONFIG_FILE:?Run scripts/kumomta-import-dkim-key.sh for each verified domain}:/run/kumomta/dkim_data.toml:ro
 
   egress-probe:
     network_mode: host

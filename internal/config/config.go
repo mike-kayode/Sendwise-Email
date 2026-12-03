@@ -40,6 +40,7 @@ type Config struct {
 	KumoInjectURL                      string
 	KumoInjectToken                    string
 	KumoInjectCAFile                   string
+	KumoDKIMConfigFile                 string
 	KumoMaxConcurrency                 int
 	BounceDomain                       string
 	StalwartManagementURL              string
@@ -350,6 +351,7 @@ func load(lookup func(string) string) (Config, error) {
 		KumoInjectURL:                      strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_URL", "")),
 		KumoInjectToken:                    strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_TOKEN", "")),
 		KumoInjectCAFile:                   strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_CA_FILE", "")),
+		KumoDKIMConfigFile:                 strings.TrimSpace(getenv(lookup, "KUMOMTA_DKIM_CONFIG_FILE", "")),
 		KumoMaxConcurrency:                 kumoMaxConcurrency,
 		BounceDomain:                       strings.ToLower(getenv(lookup, "BOUNCE_DOMAIN", "bounces.sendwise.test")),
 		StalwartManagementURL:              strings.TrimRight(getenv(lookup, "STALWART_MANAGEMENT_URL", "http://127.0.0.1:8081"), "/"),

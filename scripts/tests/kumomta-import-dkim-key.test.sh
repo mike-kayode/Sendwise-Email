@@ -12,6 +12,7 @@ KUMOMTA_DKIM_CONFIG_FILE="$tmp_dir/dkim_data.toml" \
 
 test -s "$tmp_dir/dkim/example.test/mail.key"
 test "$(stat -f '%Lp' "$tmp_dir/dkim/example.test/mail.key")" = "600"
+test "$(stat -f '%Lp' "$tmp_dir/dkim_data.toml")" = "644"
 test "$(stat -f '%Lp' "$tmp_dir/dkim")" = "755"
 test "$(stat -f '%Lp' "$tmp_dir/dkim/example.test")" = "755"
 grep -Fq '[domain."example.test"]' "$tmp_dir/dkim_data.toml"
