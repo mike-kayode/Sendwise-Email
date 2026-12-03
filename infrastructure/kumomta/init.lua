@@ -75,112 +75,6 @@ kumo.on('http_server_validate_auth_basic', function(user, password)
   return user == 'sendwise' and password == inject_token
 end)
 
--- The source and pool names map to host-assigned addresses. Kumo's source,
--- pool, queue, and family-specific path fields are documented at:
--- https://docs.kumomta.com/reference/events/get_egress_source/
--- https://docs.kumomta.com/reference/events/get_egress_pool/
--- https://docs.kumomta.com/reference/kumo/make_egress_source/
--- https://docs.kumomta.com/reference/kumo/make_egress_pool/
--- https://docs.kumomta.com/reference/events/get_queue_config/
--- https://docs.kumomta.com/reference/kumo/make_queue_config/
--- https://docs.kumomta.com/reference/events/get_egress_path_config/
--- https://docs.kumomta.com/reference/kumo/make_egress_path/
--- https://docs.kumomta.com/reference/kumo/make_egress_path/ip_lookup_strategy/
--- https://docs.kumomta.com/reference/kumo/make_egress_path/additional_source_selection_rates/
-kumo.on('get_egress_source', function(source_name)
-  local address = sources[source_name]
-  if not address then
-    error('unknown KumoMTA egress source')
-  end
-  return kumo.make_egress_source {
-    name = source_name,
-    source_address = address,
-  }
-end)
-
-kumo.on('get_egress_pool', function(pool_name)
-  if pool_name == 'kumomta_ipv6_pool' and ipv6_source ~= '' then
-    return kumo.make_egress_pool {
-      name = pool_name,
-      entries = { { name = 'kumomta_ipv6' } },
-    }
-  end
-  if pool_name == 'kumomta_ipv4_pool' then
-    return kumo.make_egress_pool {
-      name = pool_name,
-      entries = { { name = 'kumomta_ipv4' } },
-    }
-  end
-  error('requested KumoMTA egress pool is not configured')
-end)
-
-local function recipient_has_ip_family_mx(target_domain, family)
-  local mx = kumo.dns.lookup_mx(target_domain)
-  if #mx.hosts == 0 then
-    error('recipient domain has no resolvable MX hosts')
-  end
-  for _, host in ipairs(mx.hosts) do
-    local addresses = kumo.dns.lookup_addr(host)
-    if #addresses == 0 then
-      error('recipient MX address lookup returned no addresses')
-    end
-    for _, address in ipairs(addresses) do
-      local is_ipv6 = address:find(':', 1, true) ~= nil
-      if (family == 'ipv6' and is_ipv6) or (family == 'ipv4' and not is_ipv6) then
-        return true
-      end
-    end
-  end
-  return false
-end
-
--- lookup_mx and lookup_addr return the documented MX-host/address structures:
--- https://docs.kumomta.com/reference/kumo.dns/lookup_mx/
--- https://docs.kumomta.com/reference/kumo.dns/lookup_addr/
-kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
-  if domain == 'sendwise_kumo_events.log_hook' then
-    -- Let policy-extras.log_hooks supply the custom_lua protocol and constructor.
-    return nil
-  end
-
-  local target_domain = routing_domain
-  if not target_domain or target_domain == '' then
-    target_domain = domain
-  end
-  local pool
-  if recipient_has_ip_family_mx(target_domain, 'ipv4') then
-    pool = 'kumomta_ipv4_pool'
-  elseif ipv6_source ~= '' and recipient_has_ip_family_mx(target_domain, 'ipv6') then
-    pool = 'kumomta_ipv6_pool'
-  else
-    error('recipient MX has no address in a configured KumoMTA egress family')
-  end
-  return kumo.make_queue_config {
-    egress_pool = pool,
-    retry_interval = '1m',
-    max_retry_interval = '20m',
-  }
-end)
-
-kumo.on('get_egress_path_config', function(domain, egress_source, site_name)
-  local params = get_shaping_config(domain, egress_source, site_name, true)
-  params.ip_lookup_strategy =
-    egress_source == 'kumomta_ipv6' and 'Ipv6Only' or 'Ipv4Only'
-  -- This caps simultaneous connections across all destination sites. Kumo's
-  -- max_connection_rate remains scoped to each source/destination site pair.
-  -- https://docs.kumomta.com/reference/kumo/make_egress_path/additional_connection_limits/
-  params.additional_connection_limits = params.additional_connection_limits or {}
-  params.additional_connection_limits['sendwise-global-connections'] = 2
-  return kumo.make_egress_path(params)
-end)
-
--- Kumo's DKIM helper signs the generated RFC822 message before it is queued.
--- Selector and key-file configuration follow:
--- https://docs.kumomta.com/userguide/configuration/dkim/
-kumo.on('http_message_generated', function(msg)
-  dkim_signer(msg)
-end)
-
 -- The official log_hooks helper provides durable, retrying webhook queues.
 -- The batch and log_parameters fields are documented at:
 -- https://docs.kumomta.com/userguide/operation/webhooks/
@@ -255,6 +149,107 @@ log_hooks:new {
     return connection
   end,
 }
+
+-- The source and pool names map to host-assigned addresses. Kumo's source,
+-- pool, queue, and family-specific path fields are documented at:
+-- https://docs.kumomta.com/reference/events/get_egress_source/
+-- https://docs.kumomta.com/reference/events/get_egress_pool/
+-- https://docs.kumomta.com/reference/kumo/make_egress_source/
+-- https://docs.kumomta.com/reference/kumo/make_egress_pool/
+-- https://docs.kumomta.com/reference/events/get_queue_config/
+-- https://docs.kumomta.com/reference/kumo/make_queue_config/
+-- https://docs.kumomta.com/reference/events/get_egress_path_config/
+-- https://docs.kumomta.com/reference/kumo/make_egress_path/
+-- https://docs.kumomta.com/reference/kumo/make_egress_path/ip_lookup_strategy/
+-- https://docs.kumomta.com/reference/kumo/make_egress_path/additional_source_selection_rates/
+kumo.on('get_egress_source', function(source_name)
+  local address = sources[source_name]
+  if not address then
+    error('unknown KumoMTA egress source')
+  end
+  return kumo.make_egress_source {
+    name = source_name,
+    source_address = address,
+  }
+end)
+
+kumo.on('get_egress_pool', function(pool_name)
+  if pool_name == 'kumomta_ipv6_pool' and ipv6_source ~= '' then
+    return kumo.make_egress_pool {
+      name = pool_name,
+      entries = { { name = 'kumomta_ipv6' } },
+    }
+  end
+  if pool_name == 'kumomta_ipv4_pool' then
+    return kumo.make_egress_pool {
+      name = pool_name,
+      entries = { { name = 'kumomta_ipv4' } },
+    }
+  end
+  error('requested KumoMTA egress pool is not configured')
+end)
+
+local function recipient_has_ip_family_mx(target_domain, family)
+  local mx = kumo.dns.lookup_mx(target_domain)
+  if #mx.hosts == 0 then
+    error('recipient domain has no resolvable MX hosts')
+  end
+  for _, host in ipairs(mx.hosts) do
+    local addresses = kumo.dns.lookup_addr(host)
+    if #addresses == 0 then
+      error('recipient MX address lookup returned no addresses')
+    end
+    for _, address in ipairs(addresses) do
+      local is_ipv6 = address:find(':', 1, true) ~= nil
+      if (family == 'ipv6' and is_ipv6) or (family == 'ipv4' and not is_ipv6) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+-- lookup_mx and lookup_addr return the documented MX-host/address structures:
+-- https://docs.kumomta.com/reference/kumo.dns/lookup_mx/
+-- https://docs.kumomta.com/reference/kumo.dns/lookup_addr/
+kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
+  local target_domain = routing_domain
+  if not target_domain or target_domain == '' then
+    target_domain = domain
+  end
+  local pool
+  if recipient_has_ip_family_mx(target_domain, 'ipv4') then
+    pool = 'kumomta_ipv4_pool'
+  elseif ipv6_source ~= '' and recipient_has_ip_family_mx(target_domain, 'ipv6') then
+    pool = 'kumomta_ipv6_pool'
+  else
+    error('recipient MX has no address in a configured KumoMTA egress family')
+  end
+  return kumo.make_queue_config {
+    egress_pool = pool,
+    retry_interval = '1m',
+    max_retry_interval = '20m',
+  }
+end)
+
+kumo.on('get_egress_path_config', function(domain, egress_source, site_name)
+  local params = get_shaping_config(domain, egress_source, site_name, true)
+  params.ip_lookup_strategy =
+    egress_source == 'kumomta_ipv6' and 'Ipv6Only' or 'Ipv4Only'
+  -- This caps simultaneous connections across all destination sites. Kumo's
+  -- max_connection_rate remains scoped to each source/destination site pair.
+  -- https://docs.kumomta.com/reference/kumo/make_egress_path/additional_connection_limits/
+  params.additional_connection_limits = params.additional_connection_limits or {}
+  params.additional_connection_limits['sendwise-global-connections'] = 2
+  return kumo.make_egress_path(params)
+end)
+
+-- Kumo's DKIM helper signs the generated RFC822 message before it is queued.
+-- Selector and key-file configuration follow:
+-- https://docs.kumomta.com/userguide/configuration/dkim/
+kumo.on('http_message_generated', function(msg)
+  dkim_signer(msg)
+end)
 
 kumo.on('init', function()
   kumo.define_spool {
