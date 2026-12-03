@@ -1,10 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
@@ -89,5 +92,25 @@ func TestKumoTimestampedSignatureRejectsReplayAndTampering(t *testing.T) {
 	expired := sign(now.Add(-6*time.Minute).Unix(), body)
 	if verifyTimestampedWebhookSignature("integration-secret", body, expired, now) {
 		t.Fatal("expired signature was accepted")
+	}
+}
+
+func TestKumoSignedDeploySmokeBatchIsAcceptedWithoutMailOrDatabaseWrites(t *testing.T) {
+	const secret = "integration-secret"
+	body := []byte(`[{"type":"SendwiseDeploySmoke"}]`)
+	timestamp := time.Now().Unix()
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(strconv.FormatInt(timestamp, 10) + "." + string(body)))
+	signature := "t=" + strconv.FormatInt(timestamp, 10) + ", v1=" + hex.EncodeToString(mac.Sum(nil))
+
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/kumomta-events", bytes.NewReader(body))
+	request.Header.Set("X-Webhook-Signature", signature)
+	response := httptest.NewRecorder()
+	handler := &DeliveryHandler{kumoWebhookSecret: secret}
+
+	handler.kumoEventsWebhook(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("signed deploy smoke batch returned status %d, want %d: %s",
+			response.Code, http.StatusNoContent, response.Body.String())
 	}
 }

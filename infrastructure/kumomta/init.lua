@@ -66,18 +66,6 @@ local dkim_signer = dkim_sign:setup { dkim_config }
 -- Shaping TOML and provider-match fields follow the community helper guide:
 -- https://docs.kumomta.com/userguide/trafficshaping/shapingfiles/
 local get_shaping_config = shaping:setup { shaping_path }
-local event_types = {
-  Reception = true,
-  Delivery = true,
-  TransientFailure = true,
-  Delayed = true,
-  Bounce = true,
-  AdminBounce = true,
-  OOB = true,
-  Expiration = true,
-  Feedback = true,
-}
-
 -- HTTP injection fields and recipient metadata are documented at:
 -- https://docs.kumomta.com/reference/http/kumod/api_inject_v1_post/
 -- https://docs.kumomta.com/reference/http/kumod/schemas/Recipient/
@@ -151,10 +139,8 @@ end
 -- https://docs.kumomta.com/reference/kumo.dns/lookup_addr/
 kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
   if domain == 'sendwise_kumo_events.log_hook' then
-    return kumo.make_queue_config {
-      retry_interval = '1m',
-      max_retry_interval = '20m',
-    }
+    -- Let policy-extras.log_hooks supply the custom_lua protocol and constructor.
+    return nil
   end
 
   local target_domain = routing_domain
@@ -206,15 +192,26 @@ log_hooks:new {
   max_batch_latency = '5s',
   log_parameters = {
     meta = { 'extra' },
+    -- configure_log_hook supports the same per_record enable options as local logs.
+    -- https://docs.kumomta.com/reference/kumo/configure_log_hook/
+    -- https://docs.kumomta.com/reference/kumo/configure_local_logs/per_record/
+    per_record = {
+      Reception = { enable = true },
+      Delivery = { enable = true },
+      TransientFailure = { enable = true },
+      Delayed = { enable = true },
+      Bounce = { enable = true },
+      AdminBounce = { enable = true },
+      OOB = { enable = true },
+      Expiration = { enable = true },
+      Feedback = { enable = true },
+      Any = { enable = false },
+    },
   },
   queue_config = {
     retry_interval = '1m',
     max_retry_interval = '20m',
   },
-  filter = function(msg)
-    local record = msg:get_meta('log_record')
-    return not event_types[record.type]
-  end,
   constructor = function()
     local connection = {}
     local client = kumo.http.build_client {

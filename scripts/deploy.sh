@@ -404,6 +404,47 @@ outbound_smtp_check() {
   fail "smoke check failed: Stalwart could not establish outbound SMTP on $host:25"
 }
 
+kumomta_log_hook_smoke_check() {
+  local api_host_port="$1"
+  local queue_config webhook_secret_file webhook_secret timestamp signature status webhook_url
+  local body_file="${SMOKE_TEMP_DIR}/kumomta-webhook-smoke.json"
+  local response_file="${SMOKE_TEMP_DIR}/kumomta-webhook-response.json"
+
+  queue_config="$("${COMPOSE[@]}" exec -T kumomta \
+    /opt/kumomta/sbin/resolve-queue-config sendwise_kumo_events.log_hook 2>/dev/null)" ||
+    fail "KumoMTA could not resolve the log-hook queue configuration"
+  if ! grep -q 'custom_lua' <<<"$queue_config" ||
+     ! grep -q 'make.sendwise_kumo_events.log_hook' <<<"$queue_config"; then
+    fail "KumoMTA log-hook queue is missing its custom_lua constructor"
+  fi
+  log "  ok  kumomta-log-hook-queue"
+
+  webhook_secret_file="${KUMOMTA_WEBHOOK_SECRET_FILE:-./secrets/kumomta/webhook-secret}"
+  if [[ "$webhook_secret_file" != /* ]]; then
+    webhook_secret_file="$ROOT/$webhook_secret_file"
+  fi
+  [ -r "$webhook_secret_file" ] || fail "KumoMTA webhook secret file is not readable for smoke test"
+  webhook_secret="$(sed 's/[[:space:]]*$//' "$webhook_secret_file")"
+  [ -n "$webhook_secret" ] || fail "KumoMTA webhook secret file is empty"
+  webhook_url="${KUMOMTA_WEBHOOK_URL:-http://127.0.0.1:${api_host_port}/api/v1/webhooks/kumomta-events}"
+
+  # This unknown event is intentionally ignored by the API, avoiding DB writes
+  # or mail injection while still exercising signature validation and batching.
+  printf '[{"type":"SendwiseDeploySmoke"}]' > "$body_file"
+  timestamp="$(date +%s)"
+  signature="$(openssl dgst -sha256 -hmac "$webhook_secret" "$body_file" 2>/dev/null | awk '{print $NF}')" ||
+    fail "could not sign KumoMTA webhook smoke batch"
+  unset webhook_secret
+  [[ "$signature" =~ ^[[:xdigit:]]{64}$ ]] || fail "KumoMTA webhook smoke signature was not generated"
+  status="$(curl -sS -m 10 -o "$response_file" -w '%{http_code}' \
+    -H 'Content-Type: application/json' \
+    -H "X-Webhook-Signature: t=${timestamp}, v1=${signature}" \
+    --data-binary @"$body_file" \
+    "$webhook_url" 2>/dev/null || true)"
+  [ "$status" = "204" ] || fail "KumoMTA signed webhook smoke batch expected 204, got ${status:-none}"
+  log "  ok  kumomta-signed-webhook-batch (204)"
+}
+
 delivery_journey_webhook_check() {
   local api_port=8080
   if [ "$HOST_NETWORK_ENABLED" -eq 1 ]; then
@@ -534,6 +575,13 @@ smoke_tests() {
     log "  ok  kumomta-listener-auth (401)"
   fi
   http_check "legacy-api-ready"  "http://127.0.0.1:$api_host_port/readyz" "-"
+  if [ "$KUMOMTA_ENABLED" -eq 1 ]; then
+    if [ -z "$SMOKE_TEMP_DIR" ]; then
+      SMOKE_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sendwise-smoke.XXXXXX")"
+      chmod 700 "$SMOKE_TEMP_DIR"
+    fi
+    kumomta_log_hook_smoke_check "$api_host_port"
+  fi
   http_check "identity-ready"    "http://127.0.0.1:8082/readyz" "-"
   http_check "workspace-ready"   "http://127.0.0.1:8083/readyz" "-"
   # Gateway readiness must prove every upstream, including legacy, is reachable.
@@ -551,7 +599,10 @@ smoke_tests() {
   esac
   validate_smoke_credentials
   command -v jq >/dev/null 2>&1 || fail "jq is required for authenticated smoke tests"
-  SMOKE_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sendwise-smoke.XXXXXX")"
+  if [ -z "$SMOKE_TEMP_DIR" ]; then
+    SMOKE_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sendwise-smoke.XXXXXX")"
+    chmod 700 "$SMOKE_TEMP_DIR"
+  fi
   jq -n '{email: env.DEPLOY_SMOKE_EMAIL, password: env.DEPLOY_SMOKE_PASSWORD}' > "$SMOKE_TEMP_DIR/login.json"
   local auth_status access_token endpoint status
   auth_status="$(curl -sS -m 10 -o "$SMOKE_TEMP_DIR/login-response.json" -w '%{http_code}' \
