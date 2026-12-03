@@ -41,5 +41,6 @@ fi
 install -m 600 "$key_file" "$domain_dir/$selector.key"
 touch "$dkim_config"
 chmod 644 "$dkim_config"
-printf '\n%s\nselector = "%s"\n' "$domain_block" "$selector" >> "$dkim_config"
+printf '\n%s\nselector = "%s"\nheaders = ["From","To","Subject","Date","Message-ID","MIME-Version","Content-Type","List-Unsubscribe","List-Unsubscribe-Post"]\n' \
+  "$domain_block" "$selector" >> "$dkim_config"
 printf 'Installed DKIM key for %s with selector %s.\n' "$domain" "$selector"

@@ -29,6 +29,12 @@ func main() {
 		logger.Error("load config", "error", err)
 		os.Exit(1)
 	}
+	if cfg.CampaignTransport == "kumomta" {
+		if err := worker.ValidateKumoDKIMConfig(cfg.KumoDKIMConfigFile); err != nil {
+			logger.Error("validate KumoMTA DKIM config", "error", err)
+			os.Exit(1)
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

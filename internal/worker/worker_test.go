@@ -74,7 +74,8 @@ func TestEgressGateUsesConfiguredDeliveryFamily(t *testing.T) {
 
 func TestKumoCampaignRequiresDKIMBeforeInjection(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "dkim_data.toml")
-	if err := os.WriteFile(configPath, []byte("[domain.\"news.example.test\"]\nselector = \"mail\"\n"), 0600); err != nil {
+	configText := "[domain.\"news.example.test\"]\nselector = \"mail\"\nheaders = [\"From\", \"To\"]\n"
+	if err := os.WriteFile(configPath, []byte(configText), 0600); err != nil {
 		t.Fatalf("write KumoMTA DKIM selector config: %v", err)
 	}
 
@@ -93,6 +94,37 @@ func TestKumoCampaignRequiresDKIMBeforeInjection(t *testing.T) {
 	}
 	if err := requireDKIMForCampaignTransport("stalwart", "news@example.test", nil, ""); err != nil {
 		t.Fatalf("Stalwart should retain optional DKIM behavior, got %v", err)
+	}
+}
+
+func TestValidateKumoDKIMConfigRequiresSelectorAndHeadersForEveryDomain(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		want string
+	}{
+		{
+			name: "missing selector",
+			text: "[domain.\"one.example.test\"]\nheaders = [\"From\"]\n",
+			want: "one.example.test",
+		},
+		{
+			name: "later domain missing headers",
+			text: "[domain.\"one.example.test\"]\nselector = \"mail\"\nheaders = [\"From\"]\n" +
+				"[domain.\"two.example.test\"]\nselector = \"mail2\"\n",
+			want: "two.example.test",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "dkim_data.toml")
+			if err := os.WriteFile(configPath, []byte(test.text), 0600); err != nil {
+				t.Fatalf("write KumoMTA DKIM config: %v", err)
+			}
+			if err := ValidateKumoDKIMConfig(configPath); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("ValidateKumoDKIMConfig() error = %v, want an error naming %q", err, test.want)
+			}
+		})
 	}
 }
 

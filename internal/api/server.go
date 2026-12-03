@@ -352,6 +352,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/campaigns/{id}/pause", protect(s.pauseCampaign, campaignManagers...))
 	mux.Handle("POST /api/v1/campaigns/{id}/resume", protect(s.resumeCampaign, campaignManagers...))
 	mux.Handle("POST /api/v1/campaigns/{id}/cancel", protect(s.cancelCampaign, campaignManagers...))
+	mux.Handle("POST /api/v1/campaigns/{id}/retry-failed", protect(s.retryFailedCampaignRecipients, auth.RoleOwner, auth.RoleAdmin))
 
 	mux.Handle("GET /api/v1/domains", protect(s.listDomains))
 	mux.Handle("POST /api/v1/domains", protect(s.createDomain, domainManagers...))

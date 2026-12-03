@@ -42,6 +42,16 @@ type KumoSubmissionLedger interface {
 	SetState(ctx context.Context, jobID, state string) error
 }
 
+func reacquireKumoSubmission(existingHash, payloadHash, state string) (bool, error) {
+	if state == "retryable" {
+		return true, nil
+	}
+	if existingHash != payloadHash {
+		return false, errors.New("KumoMTA delivery job payload changed after reservation")
+	}
+	return false, nil
+}
+
 type PostgresKumoSubmissionLedger struct {
 	pool *pgxpool.Pool
 }
@@ -81,10 +91,11 @@ func (l *PostgresKumoSubmissionLedger) Reserve(ctx context.Context, jobID, paylo
 	`, jobID).Scan(&existingHash, &state); err != nil {
 		return false, fmt.Errorf("read KumoMTA submission reservation: %w", err)
 	}
-	if existingHash != payloadHash {
-		return false, errors.New("KumoMTA delivery job payload changed after reservation")
+	reacquire, err := reacquireKumoSubmission(existingHash, payloadHash, state)
+	if err != nil {
+		return false, err
 	}
-	if state != "retryable" {
+	if !reacquire {
 		if err := tx.Commit(ctx); err != nil {
 			return false, fmt.Errorf("commit KumoMTA submission lookup: %w", err)
 		}
@@ -92,9 +103,9 @@ func (l *PostgresKumoSubmissionLedger) Reserve(ctx context.Context, jobID, paylo
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE kumomta_submission_ledger
-		SET state = 'in_flight'::text, updated_at = now()
+		SET payload_hash = $2::text, state = 'in_flight'::text, updated_at = now()
 		WHERE delivery_job_id = $1::uuid
-	`, jobID); err != nil {
+	`, jobID, payloadHash); err != nil {
 		return false, fmt.Errorf("reacquire KumoMTA submission: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

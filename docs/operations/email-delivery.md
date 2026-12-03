@@ -45,6 +45,14 @@ This is at-most-once protection, not exactly-once delivery: if KumoMTA's respons
 delivery journey may remain submitted until a webhook event or the stuck-message alert identifies
 it for reconciliation. KumoMTA's documented injection API does not expose a server idempotency key.
 
+On a campaign report, workspace owners and admins can retry eligible failed recipients after fixing
+a definite KumoMTA injection rejection. The action only selects failed jobs with a rejected
+KumoMTA submission-ledger row and no evidence of acceptance, bounce, complaint, or unsubscribe.
+Currently unsubscribed or suppressed contacts are excluded. The job and ledger reset atomically;
+the ledger permits one new injection reservation, and the worker still performs its normal
+suppression, unsubscribe, quota, and warm-up checks. Ambiguous or accepted submissions, hard
+bounces, and other transport paths cannot be retried through this action.
+
 KumoMTA payload fields follow the official [HTTP injection API](https://docs.kumomta.com/reference/http/kumod/api_inject_v1_post/)
 and [Recipient schema](https://docs.kumomta.com/reference/http/kumod/schemas/Recipient/). HTTP
 Basic auth is validated by the policy's `http_server_validate_auth_basic` hook
@@ -148,7 +156,9 @@ For each sending/envelope domain, publish:
   record; do not publish multiple SPF records.
 - The DKIM TXT record shown in Sendwise's Domains page for the domain's selector and public key.
   Securely download the corresponding private key as an owner/admin and import it on the host with
-  `scripts/kumomta-import-dkim-key.sh`. The private key remains outside version control.
+  `scripts/kumomta-import-dkim-key.sh`. The importer writes both the selector and KumoMTA's required
+  signed-header list to that domain's `dkim_data.toml` table. Worker startup rejects any domain
+  table missing either field. The private key remains outside version control.
 - A DMARC record at `_dmarc.<domain>`. Start with a monitored policy appropriate to the domain's
   current DMARC posture, review aggregate reports, then tighten policy deliberately.
 

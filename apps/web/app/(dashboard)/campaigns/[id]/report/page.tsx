@@ -6,6 +6,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Download, Mail, MousePointerClick, Send, Users } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
+import { CampaignRetryFailedButton } from "@/components/campaign-retry-failed-button";
 import { StatCard } from "@/components/stat-card";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { StatusBadge } from "@/components/ui/badge";
@@ -257,12 +258,15 @@ export default function CampaignReportPage() {
             : undefined
         }
         actions={
-          <button
-            onClick={handleExport}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white px-4 text-sm font-medium text-slate-900 ring-1 ring-inset ring-slate-200 hover:bg-slate-50"
-          >
-            <Download className="h-4 w-4" /> Export CSV
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {campaign ? <CampaignRetryFailedButton campaign={campaign} /> : null}
+            <button
+              onClick={handleExport}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white px-4 text-sm font-medium text-slate-900 ring-1 ring-inset ring-slate-200 hover:bg-slate-50"
+            >
+              <Download className="h-4 w-4" /> Export CSV
+            </button>
+          </div>
         }
       />
 

@@ -33,14 +33,15 @@ func (l *memoryKumoLedger) Reserve(_ context.Context, jobID, hash string) (bool,
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if priorHash, ok := l.hashes[jobID]; ok {
+		if l.states[jobID] == "retryable" {
+			l.hashes[jobID] = hash
+			l.states[jobID] = "in_flight"
+			return true, nil
+		}
 		if priorHash != hash {
 			return false, errors.New("payload changed")
 		}
-		if l.states[jobID] != "retryable" {
-			return false, nil
-		}
-		l.states[jobID] = "in_flight"
-		return true, nil
+		return false, nil
 	}
 	l.hashes[jobID] = hash
 	l.states[jobID] = "in_flight"
@@ -55,6 +56,30 @@ func (l *memoryKumoLedger) SetState(_ context.Context, jobID, state string) erro
 	}
 	l.states[jobID] = state
 	return nil
+}
+
+func TestKumoRetryableReservationAcceptsRefreshedPayloadOnly(t *testing.T) {
+	tests := []struct {
+		name        string
+		existing    string
+		requested   string
+		state       string
+		wantAcquire bool
+		wantErr     bool
+	}{
+		{name: "retryable may refresh payload", existing: "old", requested: "new", state: "retryable", wantAcquire: true},
+		{name: "in-flight payload is immutable", existing: "old", requested: "new", state: "in_flight", wantErr: true},
+		{name: "same in-flight payload remains reserved", existing: "same", requested: "same", state: "in_flight"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			acquire, err := reacquireKumoSubmission(test.existing, test.requested, test.state)
+			if (err != nil) != test.wantErr || acquire != test.wantAcquire {
+				t.Fatalf("reacquireKumoSubmission() = (%t, %v), want (%t, error=%t)",
+					acquire, err, test.wantAcquire, test.wantErr)
+			}
+		})
+	}
 }
 
 func TestKumoTransportInjectsPerRecipientEnvelopeAndMetadata(t *testing.T) {
@@ -285,6 +310,37 @@ func TestKumoTransportRetriesExplicitRateLimitOnlyAfterLedgerRelease(t *testing.
 	}
 	if requests != 2 {
 		t.Fatalf("HTTP requests = %d, want 2", requests)
+	}
+}
+
+func TestKumoTransportAllowsFreshPayloadAfterExplicitRetryableReset(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if requests == 1 {
+			_, _ = io.WriteString(w, `{"success_count":0,"fail_count":1,"errors":[{"message":"headers not configured"}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"success_count":1,"fail_count":0}`)
+	}))
+	defer server.Close()
+
+	ledger := newMemoryKumoLedger()
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, ledger)
+	message := validKumoMessage()
+	if _, err := transport.Send(context.Background(), message); !IsTerminal(err) {
+		t.Fatalf("first Send() error = %v, want terminal rejection", err)
+	}
+	if err := ledger.SetState(context.Background(), message.DeliveryJobID, "retryable"); err != nil {
+		t.Fatalf("reset ledger for safe retry: %v", err)
+	}
+
+	message.Text = "refreshed unsubscribe message"
+	if _, err := transport.Send(context.Background(), message); err != nil {
+		t.Fatalf("retry Send() with refreshed payload: %v", err)
+	}
+	if requests != 2 {
+		t.Fatalf("HTTP requests = %d, want one initial rejection and one retry", requests)
 	}
 }
 

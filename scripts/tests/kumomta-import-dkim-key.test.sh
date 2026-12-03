@@ -17,6 +17,8 @@ test "$(stat -f '%Lp' "$tmp_dir/dkim")" = "755"
 test "$(stat -f '%Lp' "$tmp_dir/dkim/example.test")" = "755"
 grep -Fq '[domain."example.test"]' "$tmp_dir/dkim_data.toml"
 grep -Fq 'selector = "mail"' "$tmp_dir/dkim_data.toml"
+grep -Fq 'headers = ["From","To","Subject","Date","Message-ID","MIME-Version","Content-Type","List-Unsubscribe","List-Unsubscribe-Post"]' \
+  "$tmp_dir/dkim_data.toml"
 
 if KUMOMTA_DKIM_DIR="$tmp_dir/dkim" \
   KUMOMTA_DKIM_CONFIG_FILE="$tmp_dir/dkim_data.toml" \
