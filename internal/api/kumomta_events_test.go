@@ -95,6 +95,14 @@ func TestKumoTimestampedSignatureRejectsReplayAndTampering(t *testing.T) {
 	}
 }
 
+func TestKumoWebhookSignatureMatchesDeploySmokeVector(t *testing.T) {
+	const signature = "t=1700000000, v1=1f611bc4c0e0281501783aee0e79034e09e68c13275ef25e6d97d98265c063b2"
+	body := []byte(`[{"type":"SendwiseDeploySmoke"}]`)
+	if !verifyTimestampedWebhookSignature("integration-secret", body, signature, time.Unix(1700000000, 0)) {
+		t.Fatal("known deploy smoke signature did not match the Go webhook verifier")
+	}
+}
+
 func TestKumoSignedDeploySmokeBatchIsAcceptedWithoutMailOrDatabaseWrites(t *testing.T) {
 	const secret = "integration-secret"
 	body := []byte(`[{"type":"SendwiseDeploySmoke"}]`)

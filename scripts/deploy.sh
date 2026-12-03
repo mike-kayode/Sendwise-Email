@@ -20,6 +20,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/kumomta-webhook-signature.sh
+source "$ROOT/scripts/lib/kumomta-webhook-signature.sh"
 
 ROLLBACK_SERVICES=(api worker identity workspace gateway web egress-probe)
 ROLLBACK_IMAGE_REFS=()
@@ -408,6 +410,7 @@ kumomta_log_hook_smoke_check() {
   local api_host_port="$1"
   local queue_config webhook_secret_file webhook_secret timestamp signature status webhook_url
   local body_file="${SMOKE_TEMP_DIR}/kumomta-webhook-smoke.json"
+  local signed_payload_file="${SMOKE_TEMP_DIR}/kumomta-webhook-signature-input.txt"
   local response_file="${SMOKE_TEMP_DIR}/kumomta-webhook-response.json"
 
   queue_config="$("${COMPOSE[@]}" exec -T kumomta \
@@ -432,7 +435,7 @@ kumomta_log_hook_smoke_check() {
   # or mail injection while still exercising signature validation and batching.
   printf '[{"type":"SendwiseDeploySmoke"}]' > "$body_file"
   timestamp="$(date +%s)"
-  signature="$(openssl dgst -sha256 -hmac "$webhook_secret" "$body_file" 2>/dev/null | awk '{print $NF}')" ||
+  signature="$(kumomta_webhook_sign_file "$webhook_secret" "$timestamp" "$body_file" "$signed_payload_file")" ||
     fail "could not sign KumoMTA webhook smoke batch"
   unset webhook_secret
   [[ "$signature" =~ ^[[:xdigit:]]{64}$ ]] || fail "KumoMTA webhook smoke signature was not generated"
