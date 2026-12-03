@@ -15,7 +15,7 @@ import (
 )
 
 func main() {
-	cfg, err := config.Load()
+	cfg, err := config.LoadEgressProbe()
 	logger := observability.NewLogger(cfg.Env, "egress-probe")
 	if err != nil {
 		logger.Error("load config", "error", err)

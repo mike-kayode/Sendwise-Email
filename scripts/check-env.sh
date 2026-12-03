@@ -97,6 +97,15 @@ for name in \
   validate_positive_integer "$name"
 done
 campaign_transport="${CAMPAIGN_TRANSPORT:-stalwart}"
+if [ "$campaign_transport" = "kumomta" ]; then
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if ! grep -Eq "^${name}=" "$ENV_FILE"; then
+      echo "$name must be declared in $ENV_FILE when CAMPAIGN_TRANSPORT=kumomta" >&2
+      exit 1
+    fi
+  done < <(grep -E '^KUMOMTA_[A-Z0-9_]*_FILE=' "$ROOT/.env.example" | cut -d= -f1)
+fi
 case "$campaign_transport" in
   stalwart) ;;
   kumomta)

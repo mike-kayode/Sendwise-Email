@@ -91,7 +91,7 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-email}:${POSTGRES_PASSWORD:-email}@postgres:5432/${POSTGRES_DB:-email_platform}?sslmode=disable
-      DELIVERY_EGRESS_CHECK_INTERVAL: ${DELIVERY_EGRESS_CHECK_INTERVAL:-5m}
+      DELIVERY_EGRESS_CHECK_INTERVAL: ${DELIVERY_EGRESS_CHECK_INTERVAL:-15m}
       DELIVERY_EGRESS_CHECK_TIMEOUT: ${DELIVERY_EGRESS_CHECK_TIMEOUT:-5s}
       DELIVERY_EGRESS_CHECK_HOSTS: ${DELIVERY_EGRESS_CHECK_HOSTS:-gmail-smtp-in.l.google.com:25,outlook-com.olc.protection.outlook.com:25,mta5.am0.yahoodns.net:25}
     restart: unless-stopped

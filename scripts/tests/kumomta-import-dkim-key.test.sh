@@ -12,6 +12,8 @@ KUMOMTA_DKIM_CONFIG_FILE="$tmp_dir/dkim_data.toml" \
 
 test -s "$tmp_dir/dkim/example.test/mail.key"
 test "$(stat -f '%Lp' "$tmp_dir/dkim/example.test/mail.key")" = "600"
+test "$(stat -f '%Lp' "$tmp_dir/dkim")" = "755"
+test "$(stat -f '%Lp' "$tmp_dir/dkim/example.test")" = "755"
 grep -Fq '[domain."example.test"]' "$tmp_dir/dkim_data.toml"
 grep -Fq 'selector = "mail"' "$tmp_dir/dkim_data.toml"
 
@@ -28,3 +30,4 @@ KUMOMTA_INJECT_HOSTNAME=inject.example.test \
 openssl x509 -in "$tmp_dir/tls/inject-cert.pem" -noout -text |
   grep -Fq "DNS:inject.example.test"
 test "$(stat -f '%Lp' "$tmp_dir/tls/inject-key.pem")" = "600"
+test "$(stat -f '%Lp' "$tmp_dir/tls")" = "755"

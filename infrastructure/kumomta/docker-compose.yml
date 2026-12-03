@@ -4,6 +4,9 @@ services:
   kumomta:
     image: ghcr.io/kumocorp/kumomta:2026.09.29-b90d8bc1
     network_mode: host
+    depends_on:
+      kumomta-data-init:
+        condition: service_completed_successfully
     environment:
       KUMOMTA_INJECT_LISTEN: ${KUMOMTA_INJECT_LISTEN:-${DOCKER_HOST_GATEWAY_IP:-172.17.0.1}:8000}
       KUMOMTA_EGRESS_IPV4_SOURCE: ${KUMOMTA_EGRESS_IPV4_SOURCE:?Set KUMOMTA_EGRESS_IPV4_SOURCE to the host IPv4 egress address}
@@ -24,6 +27,14 @@ services:
       - ${KUMOMTA_DKIM_DIR:-./secrets/kumomta/dkim}:/opt/kumomta/etc/dkim:ro
       - kumomta-data:/var/lib/kumomta
     restart: unless-stopped
+
+  kumomta-data-init:
+    image: busybox:1.37.0
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /var/lib/kumomta && chown -R 999:999 /var/lib/kumomta"]
+    volumes:
+      - kumomta-data:/var/lib/kumomta
+    restart: "no"
 
   prometheus:
     extra_hosts:

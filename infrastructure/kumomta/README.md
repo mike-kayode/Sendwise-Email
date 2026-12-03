@@ -79,4 +79,9 @@ scripts/check-env.sh --no-local
 scripts/deploy.sh
 ```
 
+The deploy provisions host secret/key ownership for KumoMTA's runtime uid/gid `999:999`, keeps
+private files mode `0600`, and sets DKIM directories to `0755`. Run deployment with permission to
+apply those ownership changes. A one-shot Compose initializer also assigns the persistent
+`kumomta-data` volume to `999:999` before KumoMTA starts.
+
 For metrics, include the `observability` profile when starting the project. Verify that the KumoMTA metrics target is UP, the IPv4 egress reading is fresh, and a test message has a DKIM signature matching the DNS record before switching campaign traffic.

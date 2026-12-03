@@ -62,6 +62,32 @@ func TestLoadKumoTransportConfiguration(t *testing.T) {
 	}
 }
 
+func TestLoadEgressProbeKumoTransportDoesNotRequireInjectionConfiguration(t *testing.T) {
+	cfg, err := loadEgressProbe(configLookup(map[string]string{
+		"CAMPAIGN_TRANSPORT":          "kumomta",
+		"DELIVERY_EGRESS_CHECK_HOSTS": "mx.example.test:25",
+		"KUMOMTA_EGRESS_IPV4_SOURCE":  "192.0.2.10",
+	}))
+	if err != nil {
+		t.Fatalf("load KumoMTA probe configuration without injection settings: %v", err)
+	}
+	if cfg.CampaignTransport != "kumomta" || cfg.KumoEgressIPv4Source != "192.0.2.10" {
+		t.Fatalf("probe config = transport %q, IPv4 source %q", cfg.CampaignTransport, cfg.KumoEgressIPv4Source)
+	}
+	if cfg.KumoInjectURL != "" || cfg.KumoInjectToken != "" || cfg.KumoInjectCAFile != "" {
+		t.Fatal("egress probe config unexpectedly loaded KumoMTA injection settings")
+	}
+}
+
+func TestLoadKumoTransportStillRequiresInjectionConfiguration(t *testing.T) {
+	_, err := load(configLookup(map[string]string{
+		"CAMPAIGN_TRANSPORT": "kumomta",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "KUMOMTA_INJECT_URL") {
+		t.Fatalf("load accepted KumoMTA without injection configuration, error = %v", err)
+	}
+}
+
 func TestLoadRejectsEgressProbeIntervalBelowConnectionBudget(t *testing.T) {
 	if _, err := load(configLookup(map[string]string{
 		"DELIVERY_EGRESS_CHECK_INTERVAL": "14m",

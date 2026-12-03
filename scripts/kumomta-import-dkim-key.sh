@@ -32,7 +32,7 @@ dkim_config="${KUMOMTA_DKIM_CONFIG_FILE:-$repo_root/secrets/kumomta/dkim_data.to
 domain_dir="$dkim_dir/$domain"
 domain_block="[domain.\"$domain\"]"
 
-install -d -m 700 "$domain_dir" "$(dirname "$dkim_config")"
+install -d -m 755 "$domain_dir" "$(dirname "$dkim_config")"
 if [ -f "$dkim_config" ] && grep -Fq "$domain_block" "$dkim_config"; then
   echo "A KumoMTA DKIM selector is already configured for this domain." >&2
   exit 1

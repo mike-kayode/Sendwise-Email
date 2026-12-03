@@ -107,6 +107,49 @@ func Load() (Config, error) {
 	return load(os.Getenv)
 }
 
+func LoadEgressProbe() (Config, error) {
+	return loadEgressProbe(os.Getenv)
+}
+
+func loadEgressProbe(lookup func(string) string) (Config, error) {
+	interval, err := getenvDuration(lookup, "DELIVERY_EGRESS_CHECK_INTERVAL", 15*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	if interval < 15*time.Minute {
+		return Config{}, fmt.Errorf("DELIVERY_EGRESS_CHECK_INTERVAL must be at least 15m to respect the outbound SMTP connection budget")
+	}
+	timeout, err := getenvDuration(lookup, "DELIVERY_EGRESS_CHECK_TIMEOUT", 5*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	if timeout <= 0 {
+		return Config{}, fmt.Errorf("DELIVERY_EGRESS_CHECK_TIMEOUT must be positive")
+	}
+	gateEnabled, err := getenvBool(lookup, "DELIVERY_EGRESS_GATE_ENABLED", true)
+	if err != nil {
+		return Config{}, err
+	}
+	transport := strings.ToLower(strings.TrimSpace(getenv(lookup, "CAMPAIGN_TRANSPORT", "stalwart")))
+	if transport != "stalwart" && transport != "kumomta" {
+		return Config{}, fmt.Errorf("CAMPAIGN_TRANSPORT must be stalwart or kumomta")
+	}
+	hosts := splitCSV(getenv(lookup, "DELIVERY_EGRESS_CHECK_HOSTS",
+		"gmail-smtp-in.l.google.com:25,outlook-com.olc.protection.outlook.com:25,mta5.am0.yahoodns.net:25"))
+
+	return Config{
+		Env:                         getenv(lookup, "APP_ENV", "development"),
+		DatabaseURL:                 getenv(lookup, "DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable"),
+		CampaignTransport:           transport,
+		DeliveryEgressCheckInterval: interval,
+		DeliveryEgressCheckTimeout:  timeout,
+		DeliveryEgressCheckHosts:    hosts,
+		DeliveryEgressGateEnabled:   gateEnabled,
+		KumoEgressIPv4Source:        strings.TrimSpace(getenv(lookup, "KUMOMTA_EGRESS_IPV4_SOURCE", "")),
+		KumoEgressIPv6Source:        strings.TrimSpace(getenv(lookup, "KUMOMTA_EGRESS_IPV6_SOURCE", "")),
+	}, nil
+}
+
 func load(lookup func(string) string) (Config, error) {
 	env := getenv(lookup, "APP_ENV", "development")
 	switch env {

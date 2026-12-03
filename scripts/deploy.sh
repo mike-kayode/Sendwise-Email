@@ -350,12 +350,21 @@ start_stack() {
     log "Starting the host-gateway-only Stalwart admin proxy..."
     "${COMPOSE[@]}" up -d --no-deps stalwart-admin-proxy
   fi
-  log "Starting application services (--no-deps)..."
-  local services=(api worker identity workspace gateway web egress-probe caddy)
   if [ "$KUMOMTA_ENABLED" -eq 1 ]; then
-    services+=(kumomta)
+    log "Provisioning KumoMTA secret permissions and data volume..."
+    "$ROOT/scripts/provision-kumomta-permissions.sh" || fail "KumoMTA permission provisioning failed"
+    "${COMPOSE[@]}" run --rm --no-deps kumomta-data-init >/dev/null
   fi
-  "${COMPOSE[@]}" up -d --no-deps "${services[@]}"
+  log "Starting application services (--no-deps)..."
+  local services=(api worker identity workspace gateway web caddy)
+  if [ "$KUMOMTA_ENABLED" -eq 1 ]; then
+    "${COMPOSE[@]}" up -d --no-deps "${services[@]}"
+    "${COMPOSE[@]}" up -d --no-deps --force-recreate kumomta
+    "${COMPOSE[@]}" up -d --no-deps --force-recreate egress-probe
+  else
+    services+=(egress-probe)
+    "${COMPOSE[@]}" up -d --no-deps "${services[@]}"
+  fi
   log "Stack started"
 }
 
@@ -501,11 +510,28 @@ smoke_tests() {
   host_network_admin_bind_check
   host_network_admin_proxy_check
   if [ "$KUMOMTA_ENABLED" -eq 1 ]; then
-    local kumomta_container kumomta_running
+    local kumomta_container kumomta_running kumomta_restarts kumomta_listener
     kumomta_container="$("${COMPOSE[@]}" ps -q kumomta)"
     [ -n "$kumomta_container" ] || fail "KumoMTA container is missing after deployment"
     kumomta_running="$(docker inspect -f '{{.State.Running}}' "$kumomta_container" 2>/dev/null || true)"
     [ "$kumomta_running" = "true" ] || fail "KumoMTA container is not running; inspect its logs before enabling campaign traffic"
+    kumomta_restarts="$(docker inspect -f '{{.RestartCount}}' "$kumomta_container" 2>/dev/null || true)"
+    [ "$kumomta_restarts" = "0" ] || fail "KumoMTA has restarted $kumomta_restarts times since deployment"
+    log "  ok  kumomta-running-no-restarts"
+    local probe_container probe_running probe_restarts
+    probe_container="$("${COMPOSE[@]}" ps -q egress-probe)"
+    [ -n "$probe_container" ] || fail "egress-probe container is missing after deployment"
+    probe_running="$(docker inspect -f '{{.State.Running}}' "$probe_container" 2>/dev/null || true)"
+    [ "$probe_running" = "true" ] || fail "egress-probe is not running; inspect its logs"
+    probe_restarts="$(docker inspect -f '{{.RestartCount}}' "$probe_container" 2>/dev/null || true)"
+    [ "$probe_restarts" = "0" ] || fail "egress-probe has restarted $probe_restarts times since deployment"
+    log "  ok  egress-probe-running-no-restarts"
+    kumomta_listener="${KUMOMTA_INJECT_LISTEN:-${DOCKER_HOST_GATEWAY_IP:-172.17.0.1}:8000}"
+    local listener_status
+    listener_status="$(curl -k -sS -o /dev/null -w '%{http_code}' -m 5 \
+      "https://${kumomta_listener}/metrics" 2>/dev/null || true)"
+    [ "$listener_status" = "401" ] || fail "KumoMTA listener did not require authentication (expected 401, got ${listener_status:-none})"
+    log "  ok  kumomta-listener-auth (401)"
   fi
   http_check "legacy-api-ready"  "http://127.0.0.1:$api_host_port/readyz" "-"
   http_check "identity-ready"    "http://127.0.0.1:8082/readyz" "-"

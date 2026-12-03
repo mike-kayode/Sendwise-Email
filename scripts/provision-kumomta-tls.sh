@@ -17,7 +17,7 @@ if [ -e "$cert_file" ] || [ -e "$key_file" ]; then
   exit 1
 fi
 
-install -d -m 700 "$cert_dir"
+install -d -m 755 "$cert_dir"
 openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 825 \
   -keyout "$key_file" \
   -out "$cert_file" \
