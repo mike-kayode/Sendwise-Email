@@ -18,7 +18,7 @@ import (
 
 var placeholderPattern = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}`)
 var safeCSSSelector = regexp.MustCompile(`^[a-zA-Z0-9_.*#\[\]="':(), >+~|^$-]+$`)
-var safeMediaQuery = regexp.MustCompile(`(?i)^(?:(?:only\s+)?(?:all|screen)(?:\s+and\s+)?|\s*)\((?:min|max)-(?:device-)?(?:width|height):\s*[0-9.]+(px|em|rem)\)(?:\s+and\s+\((?:min|max)-(?:device-)?(?:width|height):\s*[0-9.]+(px|em|rem)\))*$`)
+var safeMediaQuery = regexp.MustCompile(`(?i)^(?:(?:only\s+)?(?:all|screen)(?:\s+and\s+)?|\s*)\((?:min|max)-(?:device-)?(?:width|height):\s*[0-9.]+(px|em|rem)\)(?:\s+and\s+\((?:min|max)-(?:device-)?(?:width|height):\s*[0-9.]+(px|em|rem)\))*$|^\(prefers-color-scheme:\s*(?:dark|light)\)$`)
 var safeMSOProperty = regexp.MustCompile(`^mso-[a-z-]+$`)
 var safeMSOValue = regexp.MustCompile(`^[a-zA-Z0-9 .#%(),+-]+$`)
 var unsafeCSSValue = regexp.MustCompile(`(?i)url\s*\(|expression\s*\(|javascript:|data:|@import|behavior|binding|[<>\\]`)
@@ -227,6 +227,10 @@ func appendDesignComplianceFooter(document string, setting ComplianceFooterSetti
 
 	alignment := safeAlign(setting.Alignment)
 	background := safeColor(setting.BackgroundColor, "#f8fafc")
+	// A white footer follows the reader's own light or dark background.
+	if strings.EqualFold(background, "#ffffff") {
+		background = "transparent"
+	}
 	textColor := safeColor(setting.TextColor, "#64748b")
 	buttonColor := safeColor(setting.ButtonColor, "#4f46e5")
 	buttonText := strings.TrimSpace(setting.ButtonText)
@@ -729,6 +733,8 @@ func documentWithContent(body, styles string, theme Theme, noShell bool) string 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
 %s
 </head>
 <body style="margin:0;padding:0;">
