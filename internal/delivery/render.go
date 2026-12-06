@@ -259,26 +259,40 @@ func appendDesignComplianceFooter(document string, setting ComplianceFooterSetti
 		footer.WriteString(html.EscapeString(text))
 		footer.WriteString(`</p>`)
 	}
-	if website := strings.TrimSpace(data["sender_website"]); website != "" {
-		if !isSafeURL(website) {
-			return "", fmt.Errorf("sender profile website is not a valid HTTP or HTTPS URL")
-		}
-		footer.WriteString(`<p style="margin:0 0 8px;"><a href="`)
-		footer.WriteString(html.EscapeString(website))
-		footer.WriteString(`" style="color:` + textColor + `;">`)
-		footer.WriteString(html.EscapeString(website))
-		footer.WriteString(`</a></p>`)
+	// The website and support email share one line, separated by spacing.
+	website := strings.TrimSpace(data["sender_website"])
+	if website != "" && !isSafeURL(website) {
+		return "", fmt.Errorf("sender profile website is not a valid HTTP or HTTPS URL")
 	}
-	if support := strings.TrimSpace(data["sender_support_email"]); support != "" {
-		address, err := mail.ParseAddress(support)
-		if err != nil || address.Address == "" {
+	support := strings.TrimSpace(data["sender_support_email"])
+	var supportAddress *mail.Address
+	if support != "" {
+		parsed, err := mail.ParseAddress(support)
+		if err != nil || parsed.Address == "" {
 			return "", fmt.Errorf("sender profile support email is invalid")
 		}
-		footer.WriteString(`<p style="margin:0 0 8px;">Support: <a href="mailto:`)
-		footer.WriteString(url.QueryEscape(address.Address))
-		footer.WriteString(`" style="color:` + textColor + `;">`)
-		footer.WriteString(html.EscapeString(support))
-		footer.WriteString(`</a></p>`)
+		supportAddress = parsed
+	}
+	if website != "" || supportAddress != nil {
+		footer.WriteString(`<p style="margin:0 0 8px;">`)
+		if website != "" {
+			footer.WriteString(`<a href="`)
+			footer.WriteString(html.EscapeString(website))
+			footer.WriteString(`" style="color:` + textColor + `;">`)
+			footer.WriteString(html.EscapeString(website))
+			footer.WriteString(`</a>`)
+		}
+		if website != "" && supportAddress != nil {
+			footer.WriteString(`&nbsp;&nbsp;&nbsp;&nbsp;`)
+		}
+		if supportAddress != nil {
+			footer.WriteString(`<a href="mailto:`)
+			footer.WriteString(url.QueryEscape(supportAddress.Address))
+			footer.WriteString(`" style="color:` + textColor + `;">`)
+			footer.WriteString(html.EscapeString(support))
+			footer.WriteString(`</a>`)
+		}
+		footer.WriteString(`</p>`)
 	}
 	for _, link := range socialLinks {
 		if !isSafeURL(link.URL) {
@@ -295,9 +309,9 @@ func appendDesignComplianceFooter(document string, setting ComplianceFooterSetti
 	}
 	footer.WriteString(`<p style="margin:12px 0 0;"><a href="`)
 	footer.WriteString(html.EscapeString(unsubscribeURL))
-	footer.WriteString(`" style="display:inline-block;padding:10px 18px;border-radius:4px;background-color:`)
+	footer.WriteString(`" style="display:inline-block;padding:4px 10px;border-radius:3px;font-size:10px;line-height:14px;background-color:`)
 	footer.WriteString(buttonColor)
-	footer.WriteString(`;color:#ffffff;text-decoration:none;font-weight:600;">`)
+	footer.WriteString(`;color:#ffffff;text-decoration:none;font-weight:bold;">`)
 	footer.WriteString(html.EscapeString(buttonText))
 	footer.WriteString(`</a></p></td></tr></table>`)
 	return appendFooterAtBodyEnd(document, footer.String()), nil
