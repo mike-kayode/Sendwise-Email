@@ -183,6 +183,19 @@ check_compose_config() {
   log "  all Compose configurations are valid"
 }
 
+check_root_disk_space() {
+  local available_kb used_percent free_percent
+  read -r available_kb used_percent < <(
+    df -Pk / | awk 'NR == 2 { gsub(/%/, "", $5); print $4, $5 }'
+  )
+  [[ "${available_kb:-}" =~ ^[0-9]+$ && "${used_percent:-}" =~ ^[0-9]+$ ]] \
+    || fail "cannot determine free space on /; refusing deploy"
+  free_percent=$((100 - used_percent))
+  if (( available_kb < 10485760 || free_percent < 15 )); then
+    fail "refusing deploy: / has ${available_kb} KB free (${free_percent}%); requires at least 10 GB and 15% free"
+  fi
+}
+
 take_backup() {
   local stamp dir
   stamp="$(date +%Y%m%d%H%M%S)"
@@ -682,6 +695,7 @@ case "$COMMAND" in
     run_check_env
     validate_smoke_credentials
     check_compose_config
+    check_root_disk_space
     capture_previous_images
     DEPLOY_IN_PROGRESS=1
     trap 'on_exit $?' EXIT

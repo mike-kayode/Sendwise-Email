@@ -13,12 +13,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptrace"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,7 +37,7 @@ var (
 
 type KumoSubmissionLedger interface {
 	Reserve(ctx context.Context, jobID, payloadHash string) (bool, error)
-	SetState(ctx context.Context, jobID, state string) error
+	State(ctx context.Context, jobID string) (string, error)
 }
 
 func reacquireKumoSubmission(existingHash, payloadHash, state string) (bool, error) {
@@ -114,19 +112,15 @@ func (l *PostgresKumoSubmissionLedger) Reserve(ctx context.Context, jobID, paylo
 	return true, nil
 }
 
-func (l *PostgresKumoSubmissionLedger) SetState(ctx context.Context, jobID, state string) error {
-	tag, err := l.pool.Exec(ctx, `
-		UPDATE kumomta_submission_ledger
-		SET state = $2::text, updated_at = now()
+func (l *PostgresKumoSubmissionLedger) State(ctx context.Context, jobID string) (string, error) {
+	var state string
+	if err := l.pool.QueryRow(ctx, `
+		SELECT state FROM kumomta_submission_ledger
 		WHERE delivery_job_id = $1::uuid
-	`, jobID, state)
-	if err != nil {
-		return fmt.Errorf("update KumoMTA submission state: %w", err)
+	`, jobID).Scan(&state); err != nil {
+		return "", fmt.Errorf("read KumoMTA submission state: %w", err)
 	}
-	if tag.RowsAffected() != 1 {
-		return errors.New("KumoMTA submission reservation disappeared")
-	}
-	return nil
+	return state, nil
 }
 
 type KumoTransport struct {
@@ -283,90 +277,76 @@ func (t *KumoTransport) Send(ctx context.Context, message Message) (*Result, err
 		return nil, infrastructureError(err)
 	}
 	if !reserved {
-		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
+		state, err := t.ledger.State(ctx, message.DeliveryJobID)
+		if err != nil {
+			return nil, infrastructureError(err)
+		}
+		if state == "accepted" {
+			return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
+		}
+		return nil, &ProviderError{
+			Temporary: true,
+			Message:   "KumoMTA submission is already in flight and has not been confirmed",
+		}
 	}
 
 	select {
 	case t.slots <- struct{}{}:
 		defer func() { <-t.slots }()
 	case <-ctx.Done():
-		if err := t.setState(ctx, message.DeliveryJobID, "retryable"); err != nil {
-			return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
-		}
 		return nil, infrastructureError(ctx.Err())
 	}
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint, bytes.NewReader(requestBody))
 	if err != nil {
-		_ = t.setState(ctx, message.DeliveryJobID, "retryable")
-		return nil, fmt.Errorf("create KumoMTA injection request: %w", err)
+		return nil, infrastructureError(fmt.Errorf("create KumoMTA injection request: %w", err))
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.SetBasicAuth("sendwise", t.token)
 
-	var requestWritten atomic.Bool
-	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			requestWritten.Store(info.Err == nil)
-		},
-	}))
 	response, err := t.client.Do(request)
 	if err != nil {
-		if requestWritten.Load() {
-			return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
-		}
-		if stateErr := t.setState(ctx, message.DeliveryJobID, "retryable"); stateErr != nil {
-			return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
-		}
 		return nil, infrastructureError(err)
 	}
 	defer response.Body.Close()
 
 	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, maxKumoResponseBytes))
 
-	if response.StatusCode == http.StatusTooManyRequests {
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		t.logRejectedInjection(message.DeliveryJobID, response.StatusCode, responseBody)
-		if err := t.setState(ctx, message.DeliveryJobID, "retryable"); err != nil {
-			return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
-		}
 		return nil, &ProviderError{
 			StatusCode: response.StatusCode,
 			Temporary:  true,
-			Message:    "KumoMTA temporarily rejected injection",
-		}
-	}
-	if response.StatusCode >= 500 {
-		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		t.logRejectedInjection(message.DeliveryJobID, response.StatusCode, responseBody)
-		_ = t.setState(ctx, message.DeliveryJobID, "rejected")
-		return nil, &TerminalError{Err: &ProviderError{
-			StatusCode: response.StatusCode,
 			Message:    "KumoMTA rejected injection",
-		}}
+		}
 	}
 
 	if readErr != nil {
-		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
+		return nil, &ProviderError{
+			Temporary: true,
+			Message:   "could not read KumoMTA injection response",
+		}
 	}
 	var result kumoInjectResponse
 	if err := json.Unmarshal(responseBody, &result); err != nil {
-		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
+		return nil, &ProviderError{
+			Temporary: true,
+			Message:   "could not decode KumoMTA injection response",
+		}
 	}
 	if result.SuccessCount != 1 || result.FailCount != 0 {
 		t.logRejectedInjection(message.DeliveryJobID, response.StatusCode, responseBody)
-		_ = t.setState(ctx, message.DeliveryJobID, "rejected")
 		reason := failureReason(result, t.token)
 		if reason == "" {
 			reason = "KumoMTA did not accept the recipient"
 		} else {
 			reason = "KumoMTA did not accept the recipient: " + reason
 		}
-		return nil, &TerminalError{Err: errors.New(reason)}
-	}
-	if err := t.setState(ctx, message.DeliveryJobID, "accepted"); err != nil {
-		return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
+		return nil, &ProviderError{
+			StatusCode: response.StatusCode,
+			Temporary:  true,
+			Message:    reason,
+		}
 	}
 	return &Result{MessageID: kumoMessageIDPrefix + message.DeliveryJobID, Accepted: true}, nil
 }
@@ -464,12 +444,6 @@ func truncateRunes(value string, max int) string {
 		return value
 	}
 	return string(runes[:max])
-}
-
-func (t *KumoTransport) setState(ctx context.Context, jobID, state string) error {
-	stateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	return t.ledger.SetState(stateCtx, jobID, state)
 }
 
 func stripMessageHeader(raw []byte, name string) []byte {

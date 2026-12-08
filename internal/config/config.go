@@ -42,6 +42,7 @@ type Config struct {
 	KumoInjectCAFile                   string
 	KumoDKIMConfigFile                 string
 	KumoMaxConcurrency                 int
+	KumoInflightTimeout                time.Duration
 	BounceDomain                       string
 	StalwartManagementURL              string
 	StalwartAdminUsername              string
@@ -204,6 +205,10 @@ func load(lookup func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	kumoInflightTimeout, err := getenvDuration(lookup, "KUMOMTA_IN_FLIGHT_TIMEOUT", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
 	deliveryJourneyReconcileBatch, err := getenvInt(lookup, "DELIVERY_JOURNEY_RECONCILE_BATCH", 100)
 	if err != nil {
 		return Config{}, err
@@ -353,6 +358,7 @@ func load(lookup func(string) string) (Config, error) {
 		KumoInjectCAFile:                   strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_CA_FILE", "")),
 		KumoDKIMConfigFile:                 strings.TrimSpace(getenv(lookup, "KUMOMTA_DKIM_CONFIG_FILE", "")),
 		KumoMaxConcurrency:                 kumoMaxConcurrency,
+		KumoInflightTimeout:                kumoInflightTimeout,
 		BounceDomain:                       strings.ToLower(getenv(lookup, "BOUNCE_DOMAIN", "bounces.sendwise.test")),
 		StalwartManagementURL:              strings.TrimRight(getenv(lookup, "STALWART_MANAGEMENT_URL", "http://127.0.0.1:8081"), "/"),
 		StalwartAdminUsername:              getenv(lookup, "STALWART_ADMIN_USERNAME", ""),
@@ -545,6 +551,9 @@ func load(lookup func(string) string) (Config, error) {
 	}
 	if cfg.DeliveryJourneyReconcileInterval <= 0 || cfg.DeliveryJourneyStuckAfter <= 0 {
 		return cfg, fmt.Errorf("delivery journey reconciliation interval and stuck threshold must be positive")
+	}
+	if cfg.KumoInflightTimeout <= 0 {
+		return cfg, fmt.Errorf("KUMOMTA_IN_FLIGHT_TIMEOUT must be positive")
 	}
 	if cfg.DeliveryJourneyReconcileBatch < 1 || cfg.DeliveryJourneyReconcileBatch > 1000 {
 		return cfg, fmt.Errorf("DELIVERY_JOURNEY_RECONCILE_BATCH must be between 1 and 1000")

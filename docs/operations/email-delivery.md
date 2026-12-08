@@ -38,12 +38,30 @@ signed VERP return path and personalized MIME body per recipient, the worker inj
 per request and bounds concurrent requests with `KUMOMTA_MAX_CONCURRENCY`; it does not combine
 different recipients into one KumoMTA request.
 
-The worker persists a submission reservation before making the HTTP request. Explicit 429
-responses are safe to retry; definite client-side rejection fails the job. A lost response after
-the request was written is treated as accepted and is not resubmitted, preventing duplicate mail.
-This is at-most-once protection, not exactly-once delivery: if KumoMTA's response is lost, the
-delivery journey may remain submitted until a webhook event or the stuck-message alert identifies
-it for reconciliation. KumoMTA's documented injection API does not expose a server idempotency key.
+The worker persists a submission reservation before making the HTTP request. Only a valid 2xx
+response with one successful recipient and zero failures is confirmed; the ledger acceptance and
+job `submitted` transition commit atomically. HTTP failures, timeouts, response-read/parse failures,
+and per-recipient failures set the ledger to `retryable` and defer the job with backoff. Because
+KumoMTA's documented injection API does not expose a server idempotency key, an ambiguous request
+can still have been accepted upstream; the worker's in-flight reaper waits for
+`KUMOMTA_IN_FLIGHT_TIMEOUT` (30 minutes by default) and will not requeue jobs with KumoMTA webhook
+events, acceptance/delivery/engagement evidence, or suppressed/unsubscribed contacts.
+
+For exceptional recovery of legacy `submitted` jobs whose ledger is still `in_flight`, run a
+count-only dry run first. This command requires the same database configuration as the application,
+and refuses execution unless `CAMPAIGN_TRANSPORT=kumomta`:
+
+```sh
+go run ./cmd/kumomta-requeue --campaign "$CAMPAIGN_ID" --limit 1000 --per-day 1000
+go run ./cmd/kumomta-requeue --campaign "$CAMPAIGN_ID" --limit 1000 --per-day 1000 --execute
+```
+
+`--execute` is mandatory to change rows. The command prints counts only, limits the selection to
+the configured in-flight timeout, excludes accepted/provider-event evidence and suppressed or
+unsubscribed contacts, and spreads due dates into 24-hour buckets. A fresh blocked KumoMTA egress
+gate refuses execution; actual delivery still passes through the worker's existing egress and
+warm-up daily-cap checks. Review the dry-run count before executing and use a conservative
+`--per-day` appropriate to the sender's active warm-up cap.
 
 On a campaign report, workspace owners and admins can retry eligible failed recipients after fixing
 a definite KumoMTA injection rejection. The action only selects failed jobs with a rejected

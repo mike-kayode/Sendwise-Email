@@ -107,6 +107,9 @@ Before applying migrations, `scripts/deploy.sh` checks for duplicate sending
 domains. The check is non-blocking on a fresh database where the
 `sending_domains` table does not exist, and exits before migrations if it finds
 duplicate ownership that would prevent the unique domain index from applying.
+Deploys are also refused when the root filesystem has less than 10 GB or 15%
+free space. The worker emits a disk-capacity warning hourly when root free space
+falls below 12%.
 
 ### Host-network Stalwart mode (Linux server only)
 

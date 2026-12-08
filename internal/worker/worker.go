@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/khayode/email-platform/internal/auth"
@@ -126,13 +127,27 @@ func (w *Worker) deferWithoutAge(ctx context.Context, row *jobRow, delay time.Du
 }
 
 func (w *Worker) deferInfrastructureFailure(ctx context.Context, row *jobRow, sendErr error, until time.Time) error {
-	if err := w.releaseCampaignQuota(ctx, row); err != nil {
-		return fmt.Errorf("release campaign quota after SMTP infrastructure failure: %w", err)
-	}
 	if until.Before(time.Now()) {
 		until = time.Now().Add(30 * time.Second)
 	}
-	_, err := w.pool.Exec(ctx, `
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin SMTP infrastructure deferral: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	if w.cfg.CampaignTransport == "kumomta" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE kumomta_submission_ledger
+			SET state = 'retryable', updated_at = now()
+			WHERE delivery_job_id = $1::uuid AND state = 'in_flight'
+		`, row.ID); err != nil {
+			return fmt.Errorf("release KumoMTA submission after infrastructure failure: %w", err)
+		}
+	}
+	if err := w.releaseCampaignQuotaTx(ctx, tx, row); err != nil {
+		return fmt.Errorf("release campaign quota after SMTP infrastructure failure: %w", err)
+	}
+	_, err = tx.Exec(ctx, `
 		UPDATE delivery_jobs
 		SET status = 'deferred', next_attempt_at = $2,
 		    failure_started_at = NULL, processing_started_at = NULL,
@@ -142,6 +157,9 @@ func (w *Worker) deferInfrastructureFailure(ctx context.Context, row *jobRow, se
 	`, row.ID, until, truncateError(sendErr))
 	if err != nil {
 		return fmt.Errorf("defer delivery after SMTP infrastructure failure: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit SMTP infrastructure deferral: %w", err)
 	}
 	row.Status = "deferred"
 	w.recordJourneyEvent(ctx, row, "deferred_by_sendwise", "sendwise", truncateError(sendErr), nil, nil, &until)
@@ -264,6 +282,9 @@ func New(
 	if cfg.DeliveryJourneyStuckAfter <= 0 {
 		cfg.DeliveryJourneyStuckAfter = 30 * time.Minute
 	}
+	if cfg.KumoInflightTimeout <= 0 {
+		cfg.KumoInflightTimeout = 30 * time.Minute
+	}
 	if cfg.DeliveryJourneyReconcileBatch < 1 || cfg.DeliveryJourneyReconcileBatch > 1000 {
 		cfg.DeliveryJourneyReconcileBatch = 100
 	}
@@ -308,6 +329,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	if _, err := w.bus.EnsureStream(ctx, "DELIVERY", []string{messaging.SubjectDeliveryJobs}); err != nil {
 		return err
 	}
+	w.warnIfDiskSpaceLow()
 
 	if n, err := w.campaigns.RepublishPendingWithStaleTimeout(ctx, 500, w.cfg.NATSStalePublishTimeout); err != nil {
 		w.logger.Warn("republish pending jobs", "error", err)
@@ -807,7 +829,12 @@ func (w *Worker) recordSubmission(ctx context.Context, row *jobRow, result *deli
 	retryDelay := time.Second
 	for {
 		attemptCtx, cancel := context.WithTimeout(retryCtx, 5*time.Second)
-		tag, err := w.pool.Exec(attemptCtx, `
+		var err error
+		if w.cfg.CampaignTransport == "kumomta" {
+			err = w.recordKumoSubmission(attemptCtx, row, transportMessageID)
+		} else {
+			var tag pgconn.CommandTag
+			tag, err = w.pool.Exec(attemptCtx, `
 		UPDATE delivery_jobs
 		SET status = 'submitted',
 		    attempts = attempts + CASE WHEN status = 'submitted' THEN 0 ELSE 1 END,
@@ -820,14 +847,15 @@ func (w *Worker) recordSubmission(ctx context.Context, row *jobRow, result *deli
 		    updated_at = now()
 		WHERE id = $1::uuid
 	`, row.ID, transportMessageID)
+			if err == nil && tag.RowsAffected() != 1 {
+				err = errors.New("delivery job row was not updated")
+			}
+		}
 		cancel()
-		if err == nil && tag.RowsAffected() == 1 {
+		if err == nil {
 			break
 		}
-		if err == nil {
-			err = errors.New("delivery job row was not updated")
-		}
-		w.logger.Error("SMTP accepted but delivery submission is not durable; retrying",
+		w.logger.Error("transport accepted but delivery submission is not durable; retrying",
 			"job_id", row.ID, "error", err, "retry_in", retryDelay.String())
 		time.Sleep(retryDelay)
 		if retryDelay < 30*time.Second {
@@ -840,6 +868,49 @@ func (w *Worker) recordSubmission(ctx context.Context, row *jobRow, result *deli
 
 	if err := w.recordSubmissionTracking(ctx, row, transportMessageID); err != nil {
 		w.logger.Warn("record post-submission delivery bookkeeping", "job_id", row.ID, "error", err)
+	}
+	return nil
+}
+
+func (w *Worker) recordKumoSubmission(ctx context.Context, row *jobRow, transportMessageID string) error {
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin KumoMTA accepted-submission transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE kumomta_submission_ledger
+		SET state = 'accepted', updated_at = now()
+		WHERE delivery_job_id = $1::uuid AND state IN ('in_flight', 'accepted')
+	`, row.ID)
+	if err != nil {
+		return fmt.Errorf("mark KumoMTA submission accepted: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("KumoMTA accepted submission has no active ledger reservation")
+	}
+	tag, err = tx.Exec(ctx, `
+		UPDATE delivery_jobs
+		SET status = 'submitted',
+		    attempts = attempts + CASE WHEN status = 'submitted' THEN 0 ELSE 1 END,
+		    accepted_at = COALESCE(accepted_at, now()),
+		    transport_message_id = COALESCE(transport_message_id, $2::text),
+		    quota_deferred = false,
+		    failure_started_at = NULL,
+		    processing_started_at = NULL,
+		    last_error = NULL,
+		    updated_at = now()
+		WHERE id = $1::uuid
+	`, row.ID, transportMessageID)
+	if err != nil {
+		return fmt.Errorf("mark KumoMTA delivery job submitted: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("KumoMTA delivery job row was not updated")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit KumoMTA accepted-submission transaction: %w", err)
 	}
 	return nil
 }
@@ -947,6 +1018,9 @@ func (w *Worker) handleSendFailure(ctx context.Context, row *jobRow, sendErr err
 	attempts := row.Attempts + 1
 	smtpCode := delivery.ExtractSMTPCode(sendErr)
 	bounceType, permanent := delivery.ClassifyBounce(sendErr, smtpCode)
+	if w.cfg.CampaignTransport == "kumomta" {
+		bounceType, permanent = delivery.BounceSoft, false
+	}
 
 	if permanent {
 		if bounceType == delivery.BounceHard {
@@ -957,15 +1031,29 @@ func (w *Worker) handleSendFailure(ctx context.Context, row *jobRow, sendErr err
 		return 0, w.bounceJob(ctx, row, sendErr, bounceType, smtpCode)
 	}
 
-	if attempts >= row.MaxAttempts {
+	if attempts >= row.MaxAttempts && w.cfg.CampaignTransport != "kumomta" {
 		return 0, w.deadLetterJob(ctx, row, "max_attempts_exceeded", sendErr)
 	}
 
-	if err := w.releaseCampaignQuota(ctx, row); err != nil {
-		return 30 * time.Second, err
-	}
 	delay := backoff(attempts)
-	_, err := w.pool.Exec(ctx, `
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return 30 * time.Second, fmt.Errorf("begin deferred delivery transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	if w.cfg.CampaignTransport == "kumomta" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE kumomta_submission_ledger
+			SET state = 'retryable', updated_at = now()
+			WHERE delivery_job_id = $1::uuid AND state = 'in_flight'
+		`, row.ID); err != nil {
+			return 30 * time.Second, fmt.Errorf("mark KumoMTA submission retryable: %w", err)
+		}
+	}
+	if err := w.releaseCampaignQuotaTx(ctx, tx, row); err != nil {
+		return 30 * time.Second, fmt.Errorf("release campaign quota after delivery failure: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE delivery_jobs
 		SET status = 'deferred',
 		    attempts = $2,
@@ -980,6 +1068,12 @@ func (w *Worker) handleSendFailure(ctx context.Context, row *jobRow, sendErr err
 	`, row.ID, attempts, fmt.Sprintf("%d seconds", int(delay.Seconds())), truncateError(sendErr))
 	if err != nil {
 		return 30 * time.Second, fmt.Errorf("record deferred job: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return 30 * time.Second, errors.New("delivery job row was not deferred")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 30 * time.Second, fmt.Errorf("commit deferred delivery: %w", err)
 	}
 	if _, err := w.pool.Exec(ctx, `
 		UPDATE campaign_recipient_tracking
@@ -1859,6 +1953,8 @@ func (w *Worker) maybeCompleteCampaign(ctx context.Context, campaignID, organiza
 func (w *Worker) schedulerLoop(ctx context.Context) {
 	ticker := time.NewTicker(w.cfg.SchedulerInterval)
 	defer ticker.Stop()
+	diskTicker := time.NewTicker(time.Hour)
+	defer diskTicker.Stop()
 	reconcileInterval := w.cfg.DeliveryJourneyReconcileInterval
 	if reconcileInterval <= 0 {
 		reconcileInterval = time.Minute
@@ -1878,6 +1974,8 @@ func (w *Worker) schedulerLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-diskTicker.C:
+			w.warnIfDiskSpaceLow()
 		case <-egressTicker.C:
 			w.refreshDeliveryEgressHealthMetrics(ctx)
 		case <-journeyTicker.C:
@@ -1916,6 +2014,19 @@ func (w *Worker) schedulerLoop(ctx context.Context) {
 }
 
 func (w *Worker) reconcileDeliveryJourneys(ctx context.Context) {
+	if w.cfg.CampaignTransport == "kumomta" {
+		requeued, err := delivery.ReapStuckKumoSubmissions(
+			ctx, w.pool, w.cfg.KumoInflightTimeout, 1000, 1000,
+		)
+		if err != nil {
+			w.logger.Warn("reap stuck KumoMTA submissions", "error", err)
+		} else if requeued > 0 {
+			w.logger.Warn("requeued stuck KumoMTA submissions", "count", requeued)
+		}
+		observability.DeliveryJourneyStuckMessages.Set(0)
+		return
+	}
+
 	if w.journeyReconciler != nil {
 		if _, err := w.journeyReconciler.ReconcileBatch(
 			ctx, w.cfg.DeliveryJourneyReconcileBatch, w.cfg.DeliveryJourneyStuckAfter,

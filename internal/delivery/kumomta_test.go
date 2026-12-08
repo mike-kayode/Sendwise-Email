@@ -58,6 +58,16 @@ func (l *memoryKumoLedger) SetState(_ context.Context, jobID, state string) erro
 	return nil
 }
 
+func (l *memoryKumoLedger) State(_ context.Context, jobID string) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	state, ok := l.states[jobID]
+	if !ok {
+		return "", errors.New("reservation not found")
+	}
+	return state, nil
+}
+
 func TestKumoRetryableReservationAcceptsRefreshedPayloadOnly(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -167,18 +177,24 @@ func TestKumoTransportIncludesFailureDetailsAndLogsSanitizedResponse(t *testing.
 	}))
 	defer server.Close()
 
-	transport := NewKumoTransportWithLogger(server.URL+"/api/inject/v1", secret, 1, newMemoryKumoLedger(), logger)
+	ledger := newMemoryKumoLedger()
+	transport := NewKumoTransportWithLogger(server.URL+"/api/inject/v1", secret, 1, ledger, logger)
 	message := validKumoMessage()
 	message.Text = requestMarker
 	_, err := transport.Send(context.Background(), message)
-	if !IsTerminal(err) {
-		t.Fatalf("Send() error = %T %v, want terminal", err, err)
+	var providerErr *ProviderError
+	if !errors.As(err, &providerErr) || !providerErr.Temporary {
+		t.Fatalf("Send() error = %T %v, want temporary provider error", err, err)
 	}
 	if !strings.Contains(err.Error(), "DKIM key missing") {
 		t.Fatalf("Send() error = %v, want response failure detail", err)
 	}
 	if strings.Contains(err.Error(), secret) {
-		t.Fatal("terminal error exposed the injection token")
+		t.Fatal("error exposed the injection token")
+	}
+	if ledger.states[message.DeliveryJobID] != "in_flight" {
+		t.Fatalf("transport changed ledger to %q; failure transition belongs in worker transaction",
+			ledger.states[message.DeliveryJobID])
 	}
 	logOutput := logs.String()
 	if !strings.Contains(logOutput, `"http_status":200`) ||
@@ -204,13 +220,40 @@ func TestKumoTransportTruncatesFailureReasonTo300Characters(t *testing.T) {
 
 	transport := NewKumoTransportWithLogger(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	_, err := transport.Send(context.Background(), validKumoMessage())
-	if !IsTerminal(err) {
-		t.Fatalf("Send() error = %T %v, want terminal", err, err)
+	var providerErr *ProviderError
+	if !errors.As(err, &providerErr) || !providerErr.Temporary {
+		t.Fatalf("Send() error = %T %v, want temporary provider error", err, err)
 	}
-	prefix := "KumoMTA did not accept the recipient: "
+	prefix := "provider returned HTTP 200: KumoMTA did not accept the recipient: "
 	reason := strings.TrimPrefix(err.Error(), prefix)
 	if len([]rune(reason)) != maxKumoFailureReasonRunes {
 		t.Fatalf("failure detail length = %d runes, want %d", len([]rune(reason)), maxKumoFailureReasonRunes)
+	}
+}
+
+func TestKumoTransportDoesNotConfirmMalformedOrUnsuccessful2xx(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "malformed body", body: `{"success_count":1`},
+		{name: "no successful recipient", body: `{"success_count":0,"fail_count":0}`},
+		{name: "reported recipient failure", body: `{"success_count":1,"fail_count":1}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer server.Close()
+			transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger())
+
+			result, err := transport.Send(context.Background(), validKumoMessage())
+			var providerErr *ProviderError
+			if result != nil || !errors.As(err, &providerErr) || !providerErr.Temporary {
+				t.Fatalf("Send() = (%+v, %v), want a temporary failure", result, err)
+			}
+		})
 	}
 }
 
@@ -261,7 +304,41 @@ func TestKumoTransportUsesConfiguredInjectionCA(t *testing.T) {
 	}
 }
 
-func TestKumoTransportDoesNotResubmitAmbiguousJob(t *testing.T) {
+func TestKumoTransportRetriesAmbiguousJobAfterLedgerRelease(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if requests == 1 {
+			http.Error(w, "uncertain", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"success_count":1,"fail_count":0}`)
+	}))
+	defer server.Close()
+
+	ledger := newMemoryKumoLedger()
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, ledger)
+	message := validKumoMessage()
+	first, err := transport.Send(context.Background(), message)
+	if err == nil || first != nil {
+		t.Fatalf("first Send() = (%+v, %v), want retryable failure", first, err)
+	}
+	if ledger.states[message.DeliveryJobID] != "in_flight" {
+		t.Fatalf("ledger state = %q, want in_flight until worker retry transaction", ledger.states[message.DeliveryJobID])
+	}
+	if err := ledger.SetState(context.Background(), message.DeliveryJobID, "retryable"); err != nil {
+		t.Fatalf("simulate worker retry transaction: %v", err)
+	}
+	second, err := transport.Send(context.Background(), message)
+	if err != nil || second == nil || !second.Accepted {
+		t.Fatalf("retry Send() = (%+v, %v)", second, err)
+	}
+	if requests != 2 {
+		t.Fatalf("HTTP requests = %d, want 2", requests)
+	}
+}
+
+func TestKumoTransportDoesNotTreatInFlightReservationAsAccepted(t *testing.T) {
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		requests++
@@ -269,18 +346,26 @@ func TestKumoTransportDoesNotResubmitAmbiguousJob(t *testing.T) {
 	}))
 	defer server.Close()
 
-	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger())
+	ledger := newMemoryKumoLedger()
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, ledger)
 	message := validKumoMessage()
-	first, err := transport.Send(context.Background(), message)
-	if err != nil || first == nil || !first.Accepted {
-		t.Fatalf("first Send() = (%+v, %v)", first, err)
+	if _, err := transport.Send(context.Background(), message); err == nil {
+		t.Fatal("first Send() should be retryable")
 	}
-	second, err := transport.Send(context.Background(), message)
-	if err != nil || second == nil || !second.Accepted {
-		t.Fatalf("second Send() = (%+v, %v)", second, err)
+	if err := ledger.SetState(context.Background(), message.DeliveryJobID, "in_flight"); err != nil {
+		t.Fatalf("restore ambiguous in-flight reservation: %v", err)
+	}
+
+	result, err := transport.Send(context.Background(), message)
+	var providerErr *ProviderError
+	if result != nil || !errors.As(err, &providerErr) || !providerErr.Temporary {
+		t.Fatalf("Send() = (%+v, %v), want an unconfirmed in-flight retry error", result, err)
 	}
 	if requests != 1 {
-		t.Fatalf("HTTP requests = %d, want 1", requests)
+		t.Fatalf("HTTP requests = %d, want no second injection", requests)
+	}
+	if ledger.states[message.DeliveryJobID] != "in_flight" {
+		t.Fatalf("ledger state = %q, want in_flight", ledger.states[message.DeliveryJobID])
 	}
 }
 
@@ -295,7 +380,8 @@ func TestKumoTransportRetriesExplicitRateLimitOnlyAfterLedgerRelease(t *testing.
 		_, _ = io.WriteString(w, `{"success_count":1,"fail_count":0}`)
 	}))
 	defer server.Close()
-	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger())
+	ledger := newMemoryKumoLedger()
+	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, ledger)
 
 	if _, err := transport.Send(context.Background(), validKumoMessage()); err == nil {
 		t.Fatal("expected 429 to be retryable")
@@ -304,6 +390,9 @@ func TestKumoTransportRetriesExplicitRateLimitOnlyAfterLedgerRelease(t *testing.
 		if !errors.As(err, &providerErr) || !providerErr.Temporary {
 			t.Fatalf("429 error = %T %v, want temporary ProviderError", err, err)
 		}
+	}
+	if err := ledger.SetState(context.Background(), "job-1", "retryable"); err != nil {
+		t.Fatalf("simulate worker retry transaction: %v", err)
 	}
 	if _, err := transport.Send(context.Background(), validKumoMessage()); err != nil {
 		t.Fatalf("retry Send() error = %v", err)
@@ -328,8 +417,13 @@ func TestKumoTransportAllowsFreshPayloadAfterExplicitRetryableReset(t *testing.T
 	ledger := newMemoryKumoLedger()
 	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, ledger)
 	message := validKumoMessage()
-	if _, err := transport.Send(context.Background(), message); !IsTerminal(err) {
-		t.Fatalf("first Send() error = %v, want terminal rejection", err)
+	if _, err := transport.Send(context.Background(), message); err == nil {
+		t.Fatal("first Send() should be retryable")
+	} else {
+		var providerErr *ProviderError
+		if !errors.As(err, &providerErr) || !providerErr.Temporary {
+			t.Fatalf("first Send() error = %v, want temporary rejection", err)
+		}
 	}
 	if err := ledger.SetState(context.Background(), message.DeliveryJobID, "retryable"); err != nil {
 		t.Fatalf("reset ledger for safe retry: %v", err)
@@ -344,7 +438,7 @@ func TestKumoTransportAllowsFreshPayloadAfterExplicitRetryableReset(t *testing.T
 	}
 }
 
-func TestKumoTransportMarksDefiniteClientRejectionTerminal(t *testing.T) {
+func TestKumoTransportRetriesClientRejection(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "invalid", http.StatusBadRequest)
 	}))
@@ -352,8 +446,9 @@ func TestKumoTransportMarksDefiniteClientRejectionTerminal(t *testing.T) {
 	transport := NewKumoTransport(server.URL+"/api/inject/v1", "secret", 1, newMemoryKumoLedger())
 
 	_, err := transport.Send(context.Background(), validKumoMessage())
-	if !IsTerminal(err) {
-		t.Fatalf("Send() error = %T %v, want terminal", err, err)
+	var providerErr *ProviderError
+	if !errors.As(err, &providerErr) || !providerErr.Temporary {
+		t.Fatalf("Send() error = %T %v, want temporary provider error", err, err)
 	}
 }
 
