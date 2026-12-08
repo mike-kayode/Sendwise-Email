@@ -34,27 +34,19 @@ const stuckKumoSubmissionPredicate = `
 	      WHERE e.delivery_job_id = dj.id
 	        AND (
 	            e.source = 'kumomta_webhook'
-	            OR e.event_type IN (
-	                'accepted_by_recipient_server', 'bounced', 'opened',
-	                'clicked', 'complained', 'unsubscribed'
-	            )
+	            OR e.event_type IN ('bounced', 'complained', 'opened', 'clicked', 'unsubscribed')
 	        )
 	  )
+	  -- Worker-written accepted/delivered bookkeeping is not proof of provider acceptance.
 	  AND NOT EXISTS (
 	      SELECT 1 FROM message_events e
 	      WHERE e.delivery_job_id = dj.id
-	        AND e.event_type IN (
-	            'accepted', 'delivered', 'bounced', 'opened', 'clicked',
-	            'complained', 'unsubscribed'
-	        )
+	        AND e.event_type IN ('bounced', 'complained', 'opened', 'clicked', 'unsubscribed')
 	  )
 	  AND NOT EXISTS (
 	      SELECT 1 FROM email_tracking_events e
 	      WHERE e.delivery_job_id = dj.id
-	        AND e.event_type IN (
-	            'accepted', 'delivered', 'bounced', 'opened', 'clicked',
-	            'complained', 'unsubscribed'
-	        )
+	        AND e.event_type IN ('bounced', 'complained', 'opened', 'clicked', 'unsubscribed')
 	  )
 `
 
@@ -69,6 +61,19 @@ func CountStuckKumoSubmissions(
 		return 0, err
 	}
 	return countStuckKumoSubmissions(ctx, pool, campaignID, timeout, limit, []string{"submitted"})
+}
+
+func CountReapableKumoSubmissions(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	timeout time.Duration,
+	limit int,
+) (int, error) {
+	if err := validateKumoRecovery(timeout, limit, 1); err != nil {
+		return 0, err
+	}
+	return countStuckKumoSubmissions(ctx, pool, "", timeout, limit,
+		[]string{"submitted", "queued", "deferred", "processing"})
 }
 
 func countStuckKumoSubmissions(

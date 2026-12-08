@@ -43,6 +43,8 @@ type Worker struct {
 	domainMu          sync.Mutex
 	domainInFlight    map[string]int
 	recipientRates    map[string]*rate.Limiter
+	reaperLogMu       sync.Mutex
+	lastKumoReaperLog time.Time
 	smtpBreaker       smtpCircuitBreaker
 	journeyReconciler *deliveryjourney.Reconciler
 }
@@ -866,8 +868,10 @@ func (w *Worker) recordSubmission(ctx context.Context, row *jobRow, result *deli
 		}
 	}
 
-	if err := w.recordSubmissionTracking(ctx, row, transportMessageID); err != nil {
-		w.logger.Warn("record post-submission delivery bookkeeping", "job_id", row.ID, "error", err)
+	if w.cfg.CampaignTransport != "kumomta" {
+		if err := w.recordSubmissionTracking(ctx, row, transportMessageID); err != nil {
+			w.logger.Warn("record post-submission delivery bookkeeping", "job_id", row.ID, "error", err)
+		}
 	}
 	return nil
 }
@@ -879,10 +883,28 @@ func (w *Worker) recordKumoSubmission(ctx context.Context, row *jobRow, transpor
 	}
 	defer tx.Rollback(ctx)
 
+	var jobStatus, ledgerState string
+	if err := tx.QueryRow(ctx, `
+		SELECT dj.status, ledger.state
+		FROM delivery_jobs dj
+		JOIN kumomta_submission_ledger ledger ON ledger.delivery_job_id = dj.id
+		WHERE dj.id = $1::uuid
+		FOR UPDATE OF dj, ledger
+	`, row.ID).Scan(&jobStatus, &ledgerState); err != nil {
+		return fmt.Errorf("lock KumoMTA accepted-submission rows: %w", err)
+	}
+	if jobStatus == "submitted" && ledgerState == "accepted" {
+		return nil
+	}
+	if jobStatus != "processing" || ledgerState != "in_flight" {
+		return fmt.Errorf("KumoMTA accepted submission has unexpected job/ledger state %q/%q",
+			jobStatus, ledgerState)
+	}
+
 	tag, err := tx.Exec(ctx, `
 		UPDATE kumomta_submission_ledger
 		SET state = 'accepted', updated_at = now()
-		WHERE delivery_job_id = $1::uuid AND state IN ('in_flight', 'accepted')
+		WHERE delivery_job_id = $1::uuid AND state = 'in_flight'
 	`, row.ID)
 	if err != nil {
 		return fmt.Errorf("mark KumoMTA submission accepted: %w", err)
@@ -909,6 +931,9 @@ func (w *Worker) recordKumoSubmission(ctx context.Context, row *jobRow, transpor
 	if tag.RowsAffected() != 1 {
 		return errors.New("KumoMTA delivery job row was not updated")
 	}
+	if err := w.recordSubmissionTrackingTx(ctx, tx, row, transportMessageID, true); err != nil {
+		return fmt.Errorf("record confirmed KumoMTA submission tracking: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit KumoMTA accepted-submission transaction: %w", err)
 	}
@@ -921,7 +946,22 @@ func (w *Worker) recordSubmissionTracking(ctx context.Context, row *jobRow, tran
 		return fmt.Errorf("begin post-submission bookkeeping: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	if err := w.recordSubmissionTrackingTx(ctx, tx, row, transportMessageID, false); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit post-submission bookkeeping: %w", err)
+	}
+	return nil
+}
 
+func (w *Worker) recordSubmissionTrackingTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	row *jobRow,
+	transportMessageID string,
+	deduplicateKumoStats bool,
+) error {
 	if row.QuotaReservationID != "" {
 		if err := quota.Retain(ctx, tx, quota.StreamMarketing, quota.SourceCampaignDelivery, row.QuotaReservationID); err != nil {
 			return fmt.Errorf("retain submitted campaign quota: %w", err)
@@ -948,7 +988,7 @@ func (w *Worker) recordSubmissionTracking(ctx context.Context, row *jobRow, tran
 		return fmt.Errorf("update recipient tracking submission: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `
+	acceptedEvent, err := tx.Exec(ctx, `
 		INSERT INTO email_tracking_events
 			(organization_id, campaign_id, recipient_id, contact_id, delivery_job_id,
 			 tracking_id, event_type, event_metadata, event_hash)
@@ -958,7 +998,8 @@ func (w *Worker) recordSubmissionTracking(ctx context.Context, row *jobRow, tran
 		FROM campaign_recipient_tracking
 		WHERE delivery_job_id = $4::uuid
 		ON CONFLICT DO NOTHING
-	`, row.OrganizationID, row.CampaignID, row.ContactID, row.ID); err != nil {
+	`, row.OrganizationID, row.CampaignID, row.ContactID, row.ID)
+	if err != nil {
 		return fmt.Errorf("record recipient tracking submission: %w", err)
 	}
 	if err := w.recordJourneyEventTx(ctx, tx, deliveryjourney.Event{
@@ -974,15 +1015,18 @@ func (w *Worker) recordSubmissionTracking(ctx context.Context, row *jobRow, tran
 		return fmt.Errorf("record submitted delivery journey event: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO sending_domain_daily_stats
-			(organization_id, domain, sending_day, reserved_count, successful_count)
-		VALUES ($1::uuid, lower($2::text), CURRENT_DATE, 0, 1)
-		ON CONFLICT (organization_id, domain, sending_day)
-		DO UPDATE SET successful_count = sending_domain_daily_stats.successful_count + 1,
-		              updated_at = now()
-	`, row.OrganizationID, domainOf(row.SenderEmail)); err != nil {
-		return fmt.Errorf("record successful sending-domain delivery: %w", err)
+	// The stable accepted-event hash de-duplicates legacy Kumo rows and their aggregate counters.
+	if !deduplicateKumoStats || acceptedEvent.RowsAffected() == 1 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO sending_domain_daily_stats
+				(organization_id, domain, sending_day, reserved_count, successful_count)
+			VALUES ($1::uuid, lower($2::text), CURRENT_DATE, 0, 1)
+			ON CONFLICT (organization_id, domain, sending_day)
+			DO UPDATE SET successful_count = sending_domain_daily_stats.successful_count + 1,
+			              updated_at = now()
+		`, row.OrganizationID, domainOf(row.SenderEmail)); err != nil {
+			return fmt.Errorf("record successful sending-domain delivery: %w", err)
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -1001,14 +1045,16 @@ func (w *Worker) recordSubmissionTracking(ctx context.Context, row *jobRow, tran
 		return fmt.Errorf("record submitted event: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO usage_records (organization_id, metric, quantity)
-		VALUES ($1::uuid, 'email_submitted'::text, 1)
-	`, row.OrganizationID); err != nil {
-		return fmt.Errorf("record usage: %w", err)
+	if !deduplicateKumoStats || acceptedEvent.RowsAffected() == 1 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO usage_records (organization_id, metric, quantity)
+			VALUES ($1::uuid, 'email_submitted'::text, 1)
+		`, row.OrganizationID); err != nil {
+			return fmt.Errorf("record usage: %w", err)
+		}
 	}
 
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (w *Worker) handleSendFailure(ctx context.Context, row *jobRow, sendErr error) (time.Duration, error) {
@@ -2015,13 +2061,22 @@ func (w *Worker) schedulerLoop(ctx context.Context) {
 
 func (w *Worker) reconcileDeliveryJourneys(ctx context.Context) {
 	if w.cfg.CampaignTransport == "kumomta" {
+		candidates, err := delivery.CountReapableKumoSubmissions(
+			ctx, w.pool, w.cfg.KumoInflightTimeout, 1000,
+		)
+		if err != nil {
+			w.logger.Warn("count reapable KumoMTA submissions", "error", err)
+			return
+		}
 		requeued, err := delivery.ReapStuckKumoSubmissions(
 			ctx, w.pool, w.cfg.KumoInflightTimeout, 1000, 1000,
 		)
 		if err != nil {
 			w.logger.Warn("reap stuck KumoMTA submissions", "error", err)
-		} else if requeued > 0 {
-			w.logger.Warn("requeued stuck KumoMTA submissions", "count", requeued)
+			return
+		}
+		if w.shouldLogKumoReaper(time.Now()) {
+			w.logger.Info(fmt.Sprintf("kumomta reaper: candidates=%d requeued=%d", candidates, requeued))
 		}
 		observability.DeliveryJourneyStuckMessages.Set(0)
 		return
@@ -2054,6 +2109,16 @@ func (w *Worker) reconcileDeliveryJourneys(ctx context.Context) {
 	if stuck > 0 {
 		w.logger.Warn("Stalwart delivery journeys are stuck without recent outbound events", "count", stuck)
 	}
+}
+
+func (w *Worker) shouldLogKumoReaper(now time.Time) bool {
+	w.reaperLogMu.Lock()
+	defer w.reaperLogMu.Unlock()
+	if !w.lastKumoReaperLog.IsZero() && now.Sub(w.lastKumoReaperLog) < time.Hour {
+		return false
+	}
+	w.lastKumoReaperLog = now
+	return true
 }
 
 func (w *Worker) RefreshDeliveryEgressHealthMetricsForTest(ctx context.Context) {

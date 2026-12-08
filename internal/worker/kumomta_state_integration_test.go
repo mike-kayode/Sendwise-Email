@@ -1,9 +1,12 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/khayode/email-platform/internal/config"
@@ -21,10 +24,48 @@ func TestKumoSubmissionStateTransitionsPostgres(t *testing.T) {
 	}
 
 	success := seedKumoStateJob(t, ctx, pool, "success")
-	if err := worker.recordKumoSubmission(ctx, &jobRow{ID: success.jobID}, "kumo:"+success.jobID); err != nil {
+	if err := worker.recordKumoSubmission(ctx, kumoStateJobRow(success), "kumo:"+success.jobID); err != nil {
 		t.Fatalf("record confirmed KumoMTA submission: %v", err)
 	}
 	assertKumoJobAndLedgerState(t, ctx, pool, success.jobID, "submitted", "accepted")
+	assertKumoAcceptedTrackingAndStats(t, ctx, pool, success, 1, 1)
+
+	recovered := seedKumoStateJob(t, ctx, pool, "recovered-stale-accepted")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO email_tracking_events (
+			organization_id, campaign_id, recipient_id, contact_id, delivery_job_id,
+			tracking_id, event_type, event_hash
+		)
+		SELECT dj.organization_id, dj.campaign_id, cr.id, dj.contact_id, dj.id,
+		       crt.tracking_id, 'accepted', md5(dj.id::text || ':accepted')
+		FROM delivery_jobs dj
+		JOIN campaign_recipients cr ON cr.campaign_id = dj.campaign_id AND cr.contact_id = dj.contact_id
+		JOIN campaign_recipient_tracking crt ON crt.delivery_job_id = dj.id
+		WHERE dj.id = $1::uuid
+	`, recovered.jobID); err != nil {
+		t.Fatalf("seed stale worker-accepted tracking row: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sending_domain_daily_stats
+			(organization_id, domain, sending_day, successful_count)
+		VALUES ($1::uuid, 'example.test', CURRENT_DATE, 1)
+	`, recovered.organizationID); err != nil {
+		t.Fatalf("seed pre-recovery successful count: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO usage_records (organization_id, metric, quantity)
+		VALUES ($1::uuid, 'email_submitted', 1)
+	`, recovered.organizationID); err != nil {
+		t.Fatalf("seed pre-recovery submitted usage: %v", err)
+	}
+	if err := worker.recordKumoSubmission(ctx, kumoStateJobRow(recovered), "kumo:"+recovered.jobID); err != nil {
+		t.Fatalf("record recovered KumoMTA submission: %v", err)
+	}
+	assertKumoAcceptedTrackingAndStats(t, ctx, pool, recovered, 1, 1)
+	if err := worker.recordKumoSubmission(ctx, kumoStateJobRow(recovered), "duplicate-kumo:"+recovered.jobID); err != nil {
+		t.Fatalf("repeat durable KumoMTA submission: %v", err)
+	}
+	assertKumoAcceptedTrackingAndStats(t, ctx, pool, recovered, 1, 1)
 
 	failure := seedKumoStateJob(t, ctx, pool, "failure")
 	row := &jobRow{
@@ -43,6 +84,82 @@ func TestKumoSubmissionStateTransitionsPostgres(t *testing.T) {
 		t.Fatalf("defer failed KumoMTA submission: %v", err)
 	}
 	assertKumoJobAndLedgerState(t, ctx, pool, failure.jobID, "deferred", "retryable")
+	assertKumoAcceptedTrackingAndStats(t, ctx, pool, failure, 0, 0)
+}
+
+func TestReconcileDeliveryJourneysReapsProductionShapedKumoRowPostgres(t *testing.T) {
+	pool := testutil.NewPostgres(t)
+	ctx := context.Background()
+	fixture := seedKumoStateJob(t, ctx, pool, "reconcile-stale-accepted")
+	if _, err := pool.Exec(ctx, `
+		UPDATE delivery_jobs
+		SET status = 'submitted', accepted_at = now() - interval '1 hour',
+		    updated_at = now() - interval '1 hour'
+		WHERE id = $1::uuid
+	`, fixture.jobID); err != nil {
+		t.Fatalf("make Kumo job submitted and stale: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE kumomta_submission_ledger
+		SET updated_at = now() - interval '1 hour'
+		WHERE delivery_job_id = $1::uuid
+	`, fixture.jobID); err != nil {
+		t.Fatalf("make Kumo ledger stale: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO email_tracking_events (
+			organization_id, campaign_id, recipient_id, contact_id, delivery_job_id,
+			tracking_id, event_type, event_hash
+		)
+		SELECT dj.organization_id, dj.campaign_id, cr.id, dj.contact_id, dj.id,
+		       crt.tracking_id, 'accepted', md5(dj.id::text || ':accepted')
+		FROM delivery_jobs dj
+		JOIN campaign_recipients cr ON cr.campaign_id = dj.campaign_id AND cr.contact_id = dj.contact_id
+		JOIN campaign_recipient_tracking crt ON crt.delivery_job_id = dj.id
+		WHERE dj.id = $1::uuid
+	`, fixture.jobID); err != nil {
+		t.Fatalf("seed worker-written accepted tracking event: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO delivery_journey_events (
+			organization_id, campaign_id, recipient_id, contact_id, delivery_job_id,
+			event_type, source, source_event_id, event_timestamp, event_hash
+		)
+		SELECT dj.organization_id, dj.campaign_id, cr.id, dj.contact_id, dj.id,
+		       history.event_type, 'sendwise', history.event_type,
+		       now() - interval '1 hour', dj.id::text || ':' || history.event_type
+		FROM delivery_jobs dj
+		JOIN campaign_recipients cr ON cr.campaign_id = dj.campaign_id AND cr.contact_id = dj.contact_id
+		CROSS JOIN (VALUES
+			('picked_up'), ('processing'), ('smtp_attempt'),
+			('submitted_to_mail_server'), ('queued')
+		) AS history(event_type)
+		WHERE dj.id = $1::uuid
+	`, fixture.jobID); err != nil {
+		t.Fatalf("seed normal worker journey history: %v", err)
+	}
+
+	var logOutput bytes.Buffer
+	worker := &Worker{
+		cfg: config.Config{
+			CampaignTransport:   "kumomta",
+			KumoInflightTimeout: 30 * time.Minute,
+		},
+		pool:   pool,
+		logger: slog.New(slog.NewTextHandler(&logOutput, nil)),
+	}
+	worker.reconcileDeliveryJourneys(ctx)
+	assertKumoJobAndLedgerState(t, ctx, pool, fixture.jobID, "queued", "retryable")
+	if countOccurrences(logOutput.String(), "kumomta reaper: candidates=1 requeued=1") != 1 {
+		t.Fatalf("reaper log = %q, want one count-only summary", logOutput.String())
+	}
+	if strings.Contains(logOutput.String(), fixture.email) {
+		t.Fatal("reaper log contains recipient data")
+	}
+	worker.reconcileDeliveryJourneys(ctx)
+	if countOccurrences(logOutput.String(), "kumomta reaper: candidates=") != 1 {
+		t.Fatalf("reaper emitted more than one summary within an hour: %q", logOutput.String())
+	}
 }
 
 type kumoStateFixture struct {
@@ -107,6 +224,59 @@ func seedKumoStateJob(t *testing.T, ctx context.Context, pool *pgxpool.Pool, mar
 		t.Fatalf("create %s ledger row: %v", marker, err)
 	}
 	return fixture
+}
+
+func kumoStateJobRow(fixture kumoStateFixture) *jobRow {
+	return &jobRow{
+		ID:             fixture.jobID,
+		OrganizationID: fixture.organizationID,
+		CampaignID:     fixture.campaignID,
+		RecipientID:    fixture.recipientID,
+		ContactID:      fixture.contactID,
+		Email:          fixture.email,
+		SenderEmail:    "sender@example.test",
+		Status:         "processing",
+		Attempts:       0,
+		MaxAttempts:    5,
+	}
+}
+
+func assertKumoAcceptedTrackingAndStats(
+	t *testing.T,
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	fixture kumoStateFixture,
+	wantTrackingEvents, wantAggregateCount int,
+) {
+	t.Helper()
+	var trackingEvents, successfulCount, usageCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM email_tracking_events
+		WHERE delivery_job_id = $1::uuid AND event_type = 'accepted'
+	`, fixture.jobID).Scan(&trackingEvents); err != nil {
+		t.Fatalf("count accepted tracking events: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(sum(successful_count), 0)::int
+		FROM sending_domain_daily_stats
+		WHERE organization_id = $1::uuid
+	`, fixture.organizationID).Scan(&successfulCount); err != nil {
+		t.Fatalf("count successful sends: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM usage_records
+		WHERE organization_id = $1::uuid AND metric = 'email_submitted'
+	`, fixture.organizationID).Scan(&usageCount); err != nil {
+		t.Fatalf("count submitted usage: %v", err)
+	}
+	if trackingEvents != wantTrackingEvents || successfulCount != wantAggregateCount || usageCount != wantAggregateCount {
+		t.Fatalf("Kumo tracking/stats = events %d, successful %d, usage %d; want events %d and aggregate %d",
+			trackingEvents, successfulCount, usageCount, wantTrackingEvents, wantAggregateCount)
+	}
+}
+
+func countOccurrences(value, fragment string) int {
+	return strings.Count(value, fragment)
 }
 
 func assertKumoJobAndLedgerState(
