@@ -18,9 +18,26 @@ The measured Hostinger limit is about five new outbound port-25 connections per 
 this IP; one IPv4 SMTP connection carried 20 Gmail messages in six seconds without issue. The
 shaping defaults keep per-provider connection counts at one or two, reuse connections for up to
 100 deliveries, and start Gmail, Yahoo, Outlook, and other-provider message rates at one message
-per second. The `max_message_rate` values in `shaping.toml` are the warm-up knob; increase them
-gradually only after reviewing delivery, deferral, bounce, and complaint results. Sendwise's
+per second. The worker's `KUMOMTA_INJECT_RATE` (three messages per second by default) limits
+injection independently of the generic worker rate so ready queues do not grow faster than
+provider delivery. The `max_message_rate` values in `shaping.toml` are the warm-up knob; increase
+them gradually only after reviewing delivery, deferral, bounce, and complaint results. Sendwise's
 existing warm-up, daily quota, recipient-domain limits, and concurrency controls remain in force.
+
+The durable log hook sends only Reception, Delivery, Bounce, AdminBounce, OOB, Expiration, and
+Feedback records. TransientFailure and Delayed events are intentionally disabled because frequent
+retry notices can create spool files faster than they are delivered; older queued records of those
+types are discarded locally by the hook. Hook batches contain up to 100 events with a two-second
+latency target, retry from one to 20 minutes, and expire after three days. A read-only estimate of
+the data spool can be sampled without walking it:
+
+```sh
+spool_volume="$(docker volume inspect --format '{{.Mountpoint}}' email-platform_kumomta-data)"
+scripts/kumomta-spool-stats.sh "$spool_volume/data"
+```
+
+The sampler reads only shards `00`, `80`, and `ff` and extrapolates across 256 shards. Treat its
+count as approximate; it warns above one million files unless a different threshold is supplied.
 
 KumoMTA's documented [`additional_connection_limits`](https://docs.kumomta.com/reference/kumo/make_egress_path/additional_connection_limits/)
 can enforce a shared maximum of two simultaneous outbound connections across destination sites.

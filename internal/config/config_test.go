@@ -45,6 +45,9 @@ func TestLoadDevelopmentDefaults(t *testing.T) {
 	if cfg.KumoInflightTimeout != 30*time.Minute {
 		t.Fatalf("KumoInflightTimeout = %s, want 30m", cfg.KumoInflightTimeout)
 	}
+	if cfg.KumoInjectRate != 3 {
+		t.Fatalf("KumoInjectRate = %d, want 3", cfg.KumoInjectRate)
+	}
 	if cfg.DeliveryEgressCheckInterval != 15*time.Minute {
 		t.Fatalf("DeliveryEgressCheckInterval = %s, want 15m", cfg.DeliveryEgressCheckInterval)
 	}
@@ -56,12 +59,14 @@ func TestLoadKumoTransportConfiguration(t *testing.T) {
 		"KUMOMTA_INJECT_URL":        "http://host.docker.internal:8000/api/inject/v1",
 		"KUMOMTA_INJECT_TOKEN":      "injection-secret-with-at-least-32-characters",
 		"KUMOMTA_MAX_CONCURRENCY":   "6",
+		"KUMOMTA_INJECT_RATE":       "4",
 		"KUMOMTA_IN_FLIGHT_TIMEOUT": "45m",
 	}))
 	if err != nil {
 		t.Fatalf("load KumoMTA configuration: %v", err)
 	}
-	if cfg.CampaignTransport != "kumomta" || cfg.KumoInjectToken != "injection-secret-with-at-least-32-characters" || cfg.KumoMaxConcurrency != 6 {
+	if cfg.CampaignTransport != "kumomta" || cfg.KumoInjectToken != "injection-secret-with-at-least-32-characters" ||
+		cfg.KumoMaxConcurrency != 6 || cfg.KumoInjectRate != 4 {
 		t.Fatalf("KumoMTA configuration = %+v", cfg)
 	}
 	if cfg.KumoInflightTimeout != 45*time.Minute {
@@ -92,6 +97,18 @@ func TestLoadKumoTransportStillRequiresInjectionConfiguration(t *testing.T) {
 	}))
 	if err == nil || !strings.Contains(err.Error(), "KUMOMTA_INJECT_URL") {
 		t.Fatalf("load accepted KumoMTA without injection configuration, error = %v", err)
+	}
+}
+
+func TestLoadRejectsInvalidKumoInjectionRate(t *testing.T) {
+	_, err := load(configLookup(map[string]string{
+		"CAMPAIGN_TRANSPORT":   "kumomta",
+		"KUMOMTA_INJECT_URL":   "http://host.docker.internal:8000/api/inject/v1",
+		"KUMOMTA_INJECT_TOKEN": "injection-secret-with-at-least-32-characters",
+		"KUMOMTA_INJECT_RATE":  "0",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "KUMOMTA_INJECT_RATE") {
+		t.Fatalf("load accepted invalid Kumo injection rate, error = %v", err)
 	}
 }
 

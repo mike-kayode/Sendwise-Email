@@ -162,6 +162,28 @@ func TestKumoTransportInjectsPerRecipientEnvelopeAndMetadata(t *testing.T) {
 	}
 }
 
+func TestKumoTransportEnforcesConfiguredInjectionRate(t *testing.T) {
+	requestTimes := make(chan time.Time, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestTimes <- time.Now()
+		_, _ = io.WriteString(w, `{"success_count":1,"fail_count":0}`)
+	}))
+	defer server.Close()
+
+	transport := NewKumoTransportWithRate(server.URL+"/api/inject/v1", "secret", 2, 10, newMemoryKumoLedger())
+	for index := range 2 {
+		message := validKumoMessage()
+		message.DeliveryJobID = fmt.Sprintf("job-%d", index)
+		if _, err := transport.Send(context.Background(), message); err != nil {
+			t.Fatalf("Send() request %d: %v", index, err)
+		}
+	}
+	first, second := <-requestTimes, <-requestTimes
+	if interval := second.Sub(first); interval < 80*time.Millisecond {
+		t.Fatalf("injection interval = %s, want at least 80ms for configured 10/s rate", interval)
+	}
+}
+
 func TestKumoTransportIncludesFailureDetailsAndLogsSanitizedResponse(t *testing.T) {
 	const secret = "kumomta-injection-secret"
 	const requestMarker = "never-log-this-request-body"

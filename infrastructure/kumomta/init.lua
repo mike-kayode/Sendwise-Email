@@ -80,10 +80,20 @@ end)
 -- https://docs.kumomta.com/userguide/operation/webhooks/
 -- https://docs.kumomta.com/reference/kumo/configure_log_hook/
 -- https://docs.kumomta.com/reference/kumo.digest/hmac_sha256/
+local forwarded_record_types = {
+  Reception = true,
+  Delivery = true,
+  Bounce = true,
+  AdminBounce = true,
+  OOB = true,
+  Expiration = true,
+  Feedback = true,
+}
+
 log_hooks:new {
   name = 'sendwise_kumo_events',
-  batch_size = 25,
-  max_batch_latency = '5s',
+  batch_size = 100,
+  max_batch_latency = '2s',
   log_parameters = {
     meta = { 'extra' },
     -- configure_log_hook supports the same per_record enable options as local logs.
@@ -92,8 +102,6 @@ log_hooks:new {
     per_record = {
       Reception = { enable = true },
       Delivery = { enable = true },
-      TransientFailure = { enable = true },
-      Delayed = { enable = true },
       Bounce = { enable = true },
       AdminBounce = { enable = true },
       OOB = { enable = true },
@@ -103,6 +111,9 @@ log_hooks:new {
     },
   },
   queue_config = {
+    -- Kumo expires queued hook messages after three days and logs Expiration;
+    -- this bounds how long webhook outages retain the original records.
+    max_age = '3 days',
     retry_interval = '1m',
     max_retry_interval = '20m',
   },
@@ -116,7 +127,14 @@ log_hooks:new {
     function connection:send_batch(messages)
       local records = {}
       for _, message in ipairs(messages) do
-        table.insert(records, message:get_meta('log_record'))
+        local record = message:get_meta('log_record')
+        if record and forwarded_record_types[record.type] then
+          table.insert(records, record)
+        end
+      end
+      if #records == 0 then
+        -- A successful disposition consumes filtered records without a webhook retry.
+        return 'filtered non-actionable KumoMTA log records'
       end
       local body = kumo.serde.json_encode(records)
       local timestamp = tostring(os.time())

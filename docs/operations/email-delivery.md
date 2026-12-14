@@ -27,6 +27,7 @@ CAMPAIGN_TRANSPORT=kumomta
 KUMOMTA_INJECT_URL=https://host.docker.internal:8000/api/inject/v1
 KUMOMTA_INJECT_TOKEN=
 KUMOMTA_MAX_CONCURRENCY=10
+KUMOMTA_INJECT_RATE=3
 ```
 
 In staging and production the URL must use HTTPS. The token is sent as HTTP Basic credentials and
@@ -36,7 +37,10 @@ control; it must contain at least 32 characters (for example, generate one with
 The KumoMTA API takes one envelope sender per injection request. Since Sendwise creates a distinct
 signed VERP return path and personalized MIME body per recipient, the worker injects one recipient
 per request and bounds concurrent requests with `KUMOMTA_MAX_CONCURRENCY`; it does not combine
-different recipients into one KumoMTA request.
+different recipients into one KumoMTA request. `KUMOMTA_INJECT_RATE` independently caps HTTP
+injections at three messages per second by default; this is intentionally below the global worker
+rate so injection cannot outpace the configured provider shaping queues and accumulate delayed
+messages on KumoMTA.
 
 The worker persists a submission reservation before making the HTTP request. Only a valid 2xx
 response with one successful recipient and zero failures is confirmed; the ledger acceptance and
@@ -88,10 +92,13 @@ duplicate records within the window are harmless because event hashes are idempo
 The webhook accepts a single documented KumoMTA log record, an array of records (for a batched log
 hook), or an `events` array. The policy must include the recipient's `extra` metadata in the log
 record so that `campaign_id`, `recipient_id`, and `delivery_job_id` correlate exactly. Event mapping:
-`Reception` -> submitted, `TransientFailure`/`Delayed` -> deferred, `Delivery` -> accepted by the
-recipient server, `Bounce`/`AdminBounce`/`OOB` -> bounced, `Expiration` -> expired, and `Feedback`
--> complained. Event times, recipient MX name, SMTP code, enhanced code, response text, attempt
-count, and the complete log record are retained in the append-only journey timeline. The
+`Reception` -> submitted, `Delivery` -> accepted by the recipient server,
+`Bounce`/`AdminBounce`/`OOB` -> bounced, `Expiration` -> expired, and `Feedback` -> complained.
+`TransientFailure` and `Delayed` are deliberately not emitted or forwarded: repeated retry
+deferrals are noisy, non-terminal outcomes and can overwhelm both the durable hook spool and the
+webhook database. Records queued by an older configuration are filtered and acknowledged locally
+without a webhook request. Event times, recipient MX name, SMTP code, enhanced code, response text,
+attempt count, and the complete forwarded log record are retained in the append-only journey timeline. The
 documented KumoMTA [Log Record schema](https://docs.kumomta.com/reference/log_record/) does not
 include a next-retry timestamp; `next_retry_at` is therefore unset for these records rather than
 being estimated. KumoMTA-sourced jobs are excluded from the Stalwart queue reconciler so their
@@ -99,7 +106,24 @@ status is not inferred from absence in Stalwart's queue.
 
 KumoMTA event field names and record types follow the official [Log Record schema](https://docs.kumomta.com/reference/log_record/),
 [durable webhook guide](https://docs.kumomta.com/userguide/operation/webhooks/), and
-[`configure_log_hook`](https://docs.kumomta.com/reference/kumo/configure_log_hook/) reference.
+[`configure_log_hook`](https://docs.kumomta.com/reference/kumo/configure_log_hook/) reference
+for the pinned `2026.09.29-b90d8bc1` image. The hook batches up to 100 records with a two-second
+latency target, retries from one minute up to 20 minutes, and expires queued hook records after
+three days. KumoMTA discards expired hook messages and emits their `Expiration` records; that
+terminal outcome is forwarded if the hook is available. The worker also logs a root-filesystem
+warning if free space falls below 12% or free inodes fall below 20%. Deploy refuses a root
+filesystem with less than 10 GB or 15% free space, or less than 25% free inodes.
+
+To estimate the data-spool message count without walking the full spool, run the sampler against
+the KumoMTA Docker volume mountpoint. It uses `ls -f` on only three of the 256 hash shards:
+
+```sh
+spool_volume="$(docker volume inspect --format '{{.Mountpoint}}' email-platform_kumomta-data)"
+scripts/kumomta-spool-stats.sh "$spool_volume/data"
+```
+
+The estimate is approximate and emits a warning above one million messages by default; an
+optional second argument overrides that warning threshold.
 
 ## KumoMTA host-network operations
 

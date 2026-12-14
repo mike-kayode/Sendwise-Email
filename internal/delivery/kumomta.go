@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/time/rate"
 )
 
 const kumoMessageIDPrefix = "kumo:"
@@ -129,16 +130,37 @@ type KumoTransport struct {
 	client   *http.Client
 	ledger   KumoSubmissionLedger
 	slots    chan struct{}
+	injector *rate.Limiter
 	logger   *slog.Logger
 }
 
 func NewKumoTransport(endpoint, token string, maxConcurrency int, ledger KumoSubmissionLedger) *KumoTransport {
-	return NewKumoTransportWithLogger(endpoint, token, maxConcurrency, ledger, nil)
+	return NewKumoTransportWithRate(endpoint, token, maxConcurrency, 3, ledger)
 }
 
 func NewKumoTransportWithLogger(endpoint, token string, maxConcurrency int, ledger KumoSubmissionLedger, logger *slog.Logger) *KumoTransport {
+	return NewKumoTransportWithRateAndLogger(endpoint, token, maxConcurrency, 3, ledger, logger)
+}
+
+func NewKumoTransportWithRate(
+	endpoint, token string,
+	maxConcurrency, injectRate int,
+	ledger KumoSubmissionLedger,
+) *KumoTransport {
+	return NewKumoTransportWithRateAndLogger(endpoint, token, maxConcurrency, injectRate, ledger, nil)
+}
+
+func NewKumoTransportWithRateAndLogger(
+	endpoint, token string,
+	maxConcurrency, injectRate int,
+	ledger KumoSubmissionLedger,
+	logger *slog.Logger,
+) *KumoTransport {
 	if maxConcurrency < 1 {
 		maxConcurrency = 1
+	}
+	if injectRate < 1 {
+		injectRate = 3
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -152,9 +174,10 @@ func NewKumoTransportWithLogger(endpoint, token string, maxConcurrency int, ledg
 				return http.ErrUseLastResponse
 			},
 		},
-		ledger: ledger,
-		slots:  make(chan struct{}, maxConcurrency),
-		logger: logger,
+		ledger:   ledger,
+		slots:    make(chan struct{}, maxConcurrency),
+		injector: rate.NewLimiter(rate.Limit(injectRate), 1),
+		logger:   logger,
 	}
 }
 
@@ -163,7 +186,17 @@ func NewKumoTransportWithCA(endpoint, token string, maxConcurrency int, ledger K
 }
 
 func NewKumoTransportWithCAAndLogger(endpoint, token string, maxConcurrency int, ledger KumoSubmissionLedger, caFile string, logger *slog.Logger) (*KumoTransport, error) {
-	transport := NewKumoTransportWithLogger(endpoint, token, maxConcurrency, ledger, logger)
+	return NewKumoTransportWithCAAndLoggerAndRate(endpoint, token, maxConcurrency, 3, ledger, caFile, logger)
+}
+
+func NewKumoTransportWithCAAndLoggerAndRate(
+	endpoint, token string,
+	maxConcurrency, injectRate int,
+	ledger KumoSubmissionLedger,
+	caFile string,
+	logger *slog.Logger,
+) (*KumoTransport, error) {
+	transport := NewKumoTransportWithRateAndLogger(endpoint, token, maxConcurrency, injectRate, ledger, logger)
 	if strings.TrimSpace(caFile) == "" {
 		return transport, nil
 	}
@@ -272,6 +305,9 @@ func (t *KumoTransport) Send(ctx context.Context, message Message) (*Result, err
 		return nil, fmt.Errorf("hash KumoMTA injection: %w", err)
 	}
 	hash := sha256.Sum256(hashInput)
+	if err := t.injector.Wait(ctx); err != nil {
+		return nil, infrastructureError(err)
+	}
 	reserved, err := t.ledger.Reserve(ctx, message.DeliveryJobID, hex.EncodeToString(hash[:]))
 	if err != nil {
 		return nil, infrastructureError(err)

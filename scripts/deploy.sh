@@ -184,7 +184,7 @@ check_compose_config() {
 }
 
 check_root_disk_space() {
-  local available_kb used_percent free_percent
+  local available_kb used_percent free_percent inode_used_percent free_inode_percent
   read -r available_kb used_percent < <(
     df -Pk / | awk 'NR == 2 { gsub(/%/, "", $5); print $4, $5 }'
   )
@@ -193,6 +193,26 @@ check_root_disk_space() {
   free_percent=$((100 - used_percent))
   if (( available_kb < 10485760 || free_percent < 15 )); then
     fail "refusing deploy: / has ${available_kb} KB free (${free_percent}%); requires at least 10 GB and 15% free"
+  fi
+  inode_used_percent="$(
+    df -Pi / | awk '
+      NR == 1 {
+        for (i = 1; i <= NF; i++) {
+          header = tolower($i)
+          if (header == "iuse%" || header == "%iused") column = i
+        }
+      }
+      NR == 2 && column {
+        gsub(/%/, "", $column)
+        print $column
+      }
+    '
+  )"
+  [[ "${inode_used_percent:-}" =~ ^[0-9]+$ ]] \
+    || fail "cannot determine free inodes on /; refusing deploy"
+  free_inode_percent=$((100 - inode_used_percent))
+  if (( free_inode_percent < 25 )); then
+    fail "refusing deploy: / has ${free_inode_percent}% free inodes; requires at least 25% free inodes"
   fi
 }
 

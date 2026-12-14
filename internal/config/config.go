@@ -42,6 +42,7 @@ type Config struct {
 	KumoInjectCAFile                   string
 	KumoDKIMConfigFile                 string
 	KumoMaxConcurrency                 int
+	KumoInjectRate                     int
 	KumoInflightTimeout                time.Duration
 	BounceDomain                       string
 	StalwartManagementURL              string
@@ -324,6 +325,10 @@ func load(lookup func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	kumoInjectRate, err := getenvInt(lookup, "KUMOMTA_INJECT_RATE", 3)
+	if err != nil {
+		return Config{}, err
+	}
 
 	superAdminEmails := splitCSV(getenv(lookup, "SUPER_ADMIN_EMAILS", ""))
 	webhookSecret := getenv(lookup, "WEBHOOK_SECRET", "")
@@ -358,6 +363,7 @@ func load(lookup func(string) string) (Config, error) {
 		KumoInjectCAFile:                   strings.TrimSpace(getenv(lookup, "KUMOMTA_INJECT_CA_FILE", "")),
 		KumoDKIMConfigFile:                 strings.TrimSpace(getenv(lookup, "KUMOMTA_DKIM_CONFIG_FILE", "")),
 		KumoMaxConcurrency:                 kumoMaxConcurrency,
+		KumoInjectRate:                     kumoInjectRate,
 		KumoInflightTimeout:                kumoInflightTimeout,
 		BounceDomain:                       strings.ToLower(getenv(lookup, "BOUNCE_DOMAIN", "bounces.sendwise.test")),
 		StalwartManagementURL:              strings.TrimRight(getenv(lookup, "STALWART_MANAGEMENT_URL", "http://127.0.0.1:8081"), "/"),
@@ -444,6 +450,9 @@ func load(lookup func(string) string) (Config, error) {
 	}
 	if cfg.KumoMaxConcurrency < 1 || cfg.KumoMaxConcurrency > 100 {
 		return cfg, fmt.Errorf("KUMOMTA_MAX_CONCURRENCY must be between 1 and 100")
+	}
+	if cfg.KumoInjectRate < 1 || cfg.KumoInjectRate > 100 {
+		return cfg, fmt.Errorf("KUMOMTA_INJECT_RATE must be between 1 and 100")
 	}
 
 	if cfg.JWTSecret == "" {
