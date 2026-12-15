@@ -200,6 +200,8 @@ export type Campaign = {
   content: Json;
   status: string;
   recipient_count: number;
+  delivery_deadline_hours?: number;
+  delivery_deadline_at?: string;
   track_opens: boolean;
   track_clicks: boolean;
   scheduled_at?: string;
@@ -282,8 +284,32 @@ export type CampaignReport = {
     stuck: number;
   };
   rates: { open_rate: number; click_rate: number; bounce_rate: number; delivered_rate: number };
-  summary?: { total_recipients: number; sent: number; delivered: number; unique_opens: number; open_events: number; unique_clicks: number; click_events: number; failed: number; unsubscribes: number; complaints: number };
+  summary?: { total_recipients: number; sent: number; delivered: number; bounced: number; cancelled_by_deadline: number; unique_opens: number; open_events: number; unique_clicks: number; click_events: number; failed: number; unsubscribes: number; complaints: number };
+  health?: CampaignHealth;
   top_links: { url: string; clicks: number }[];
+};
+
+export type CampaignPreflight = {
+ recipient_count: number;
+ provider_counts: Record<string, number>;
+ estimated_completion_at: string;
+ deadline_at: string;
+ can_finish_before_deadline: boolean;
+ warmup_days: number;
+ estimated_hours: number;
+};
+
+export type CampaignHealth = {
+ injected: number;
+ kumomta_queue: number;
+ delivered: number;
+ bounced: number;
+ deferred: number;
+ webhook_backlog_size: number;
+ oldest_undelivered_at: string | null;
+ oldest_undelivered_age_seconds: number;
+ last_delivery_at: string | null;
+ no_delivery_alert: boolean;
 };
 
 export type ValidationCheck = {

@@ -9,12 +9,136 @@ import (
 	"github.com/khayode/email-platform/internal/httpx"
 )
 
+func (s *Server) resendUndeliveredCampaign(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("id")
+	if _, err := uuid.Parse(sourceID); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid_campaign_id", "The campaign ID is invalid.")
+		return
+	}
+	organizationID := s.organizationID(r)
+	tx, err := s.pool.Begin(r.Context())
+	if err != nil {
+		s.logger.Error("begin undelivered campaign resend", "error", err, "campaign_id", sourceID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not create an undelivered resend.")
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var resendID string
+	err = tx.QueryRow(r.Context(), `
+			INSERT INTO campaigns (
+				organization_id, created_by, name, subject, preview_text, sender_name,
+				sender_email, sender_identity_id, reply_to, list_id, segment_id, template_id,
+				content, status, track_opens, track_clicks, sender_postal_address,
+				delivery_deadline_hours
+			)
+			SELECT organization_id, created_by, left(name || ' (undelivered resend)', 255),
+			       subject, preview_text, sender_name, sender_email, sender_identity_id,
+			       reply_to, list_id, segment_id, template_id, content, 'processing'::text,
+			       track_opens, track_clicks, sender_postal_address, delivery_deadline_hours
+			FROM campaigns
+			WHERE id = $1::uuid AND organization_id = $2::uuid
+			RETURNING id::text
+		`, sourceID, organizationID).Scan(&resendID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		httpx.Error(w, http.StatusNotFound, "campaign_not_found", "The campaign could not be found.")
+		return
+	}
+	if err != nil {
+		s.logger.Error("create undelivered resend campaign", "error", err, "campaign_id", sourceID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not create an undelivered resend.")
+		return
+	}
+	tag, err := tx.Exec(r.Context(), `
+			INSERT INTO campaign_recipients (organization_id, campaign_id, contact_id, email, status)
+			SELECT source.organization_id, $3::uuid, source.contact_id, contact.email, 'pending'::text
+			FROM campaign_recipients source
+			JOIN contacts contact
+			  ON contact.id = source.contact_id
+			 AND contact.organization_id = source.organization_id
+			 AND contact.status = 'subscribed'::text
+			WHERE source.organization_id = $1::uuid
+			  AND source.campaign_id = $2::uuid
+			  AND NOT EXISTS (
+			      SELECT 1 FROM suppressions sup
+			      WHERE sup.organization_id = source.organization_id
+			        AND lower(sup.email) = lower(contact.email)
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM campaign_recipient_tracking prior
+			      WHERE prior.organization_id = source.organization_id
+			        AND prior.campaign_id = source.campaign_id
+			        AND prior.contact_id = source.contact_id
+			        AND (
+			            prior.delivery_status IN ('accepted'::text, 'delivered'::text, 'bounced'::text,
+			                'complained'::text, 'unsubscribed'::text)
+			            OR prior.open_count > 0 OR prior.click_count > 0
+			        )
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM message_events event
+			      WHERE event.organization_id = source.organization_id
+			        AND event.campaign_id = source.campaign_id
+			        AND event.contact_id = source.contact_id
+			        AND event.event_type IN (
+			            'accepted'::text, 'delivered'::text, 'bounced'::text, 'complained'::text,
+			            'unsubscribed'::text, 'opened'::text, 'clicked'::text
+			        )
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM delivery_journey_events event
+			      WHERE event.organization_id = source.organization_id
+			        AND event.campaign_id = source.campaign_id
+			        AND event.contact_id = source.contact_id
+			        AND event.event_type IN (
+			            'accepted_by_recipient_server'::text, 'bounced'::text, 'complained'::text,
+			            'unsubscribed'::text, 'opened'::text, 'clicked'::text
+			        )
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM delivery_jobs active
+			      WHERE active.organization_id = source.organization_id
+			        AND active.campaign_id = source.campaign_id
+			        AND active.contact_id = source.contact_id
+			        AND active.status IN ('queued'::text, 'processing'::text, 'submitted'::text, 'deferred'::text)
+			  )
+			ON CONFLICT (campaign_id, contact_id) DO NOTHING
+		`, organizationID, sourceID, resendID)
+	if err != nil {
+		s.logger.Error("snapshot undelivered campaign recipients", "error", err, "campaign_id", sourceID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not select undelivered recipients.")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		s.logger.Error("commit undelivered campaign resend", "error", err, "campaign_id", sourceID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not create an undelivered resend.")
+		return
+	}
+	queued, err := s.campaigns.Queue(r.Context(), resendID, organizationID)
+	if err != nil {
+		s.logger.Error("queue undelivered campaign resend", "error", err, "campaign_id", resendID)
+		_, _ = s.pool.Exec(r.Context(), `
+				UPDATE campaigns SET status = 'failed'::text, updated_at = now()
+				WHERE id = $1::uuid AND organization_id = $2::uuid
+			`, resendID, organizationID)
+		s.writeQueueError(w, err)
+		return
+	}
+	if queued != int(tag.RowsAffected()) {
+		s.logger.Error("undelivered resend recipient count changed while queueing",
+			"campaign_id", resendID, "snapshot_count", tag.RowsAffected(), "queued_jobs", queued)
+	}
+	httpx.JSON(w, http.StatusAccepted, map[string]any{
+		"campaign_id": resendID,
+		"queued_jobs": queued,
+	})
+}
+
 func (s *Server) retryFailedCampaignRecipients(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.CampaignTransport != "kumomta" {
 		httpx.Error(w, http.StatusConflict, "campaign_retry_transport_unavailable", "Failed-recipient retry is available only when KumoMTA is the campaign transport.")
 		return
 	}
-
 	campaignID := r.PathValue("id")
 	if _, err := uuid.Parse(campaignID); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid_campaign_id", "The campaign ID is invalid.")

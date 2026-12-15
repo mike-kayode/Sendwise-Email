@@ -75,6 +75,31 @@ the ledger permits one new injection reservation, and the worker still performs 
 suppression, unsubscribe, quota, and warm-up checks. Ambiguous or accepted submissions, hard
 bounces, and other transport paths cannot be retried through this action.
 
+KumoMTA jobs are dead-lettered after 24 attempts or 72 hours from the first failure
+(`KUMOMTA_RETRY_MAX_AGE` controls the age limit). The job retains a clear failure reason and its
+ledger becomes retryable; the campaign's **Retry failed** action can safely requeue it after an
+operator reviews the cause.
+
+## Campaign delivery deadlines and health
+
+Campaigns default to a 12-hour delivery deadline. Set `CAMPAIGN_DELIVERY_DEADLINE` to change the
+default; an individual campaign can set a deadline from 1 hour to 30 days. At expiry, the worker
+cancels remaining queued jobs and asks KumoMTA to remove matching campaign mail from its queue.
+The campaign report separates recipient-server delivery, bounces, and deadline cancellations.
+
+Before launch, the preview estimates eligible recipients by provider, active warm-up capacity, and
+configured transport/shaping rates. If the estimate exceeds the deadline, launch is blocked until
+the sender chooses to spread the campaign across warm-up days; that choice extends the deadline to
+cover the estimate. The report's **Re-send undelivered** action creates a new campaign from only
+eligible recipients. It excludes delivered/accepted, bounced, engaged, suppressed, unsubscribed,
+and still-active recipients.
+
+The report's Campaign health panel refreshes every 30 seconds. It shows injected messages, the
+unresolved KumoMTA queue estimate, delivered, bounced, deferred, webhook backlog, and oldest
+undelivered age. It raises an alert when undelivered jobs remain and there has been no recipient-
+server delivery for 15 minutes. The webhook backlog value is workspace-wide because batches are
+persisted before their campaign identifiers are processed.
+
 KumoMTA payload fields follow the official [HTTP injection API](https://docs.kumomta.com/reference/http/kumod/api_inject_v1_post/)
 and [Recipient schema](https://docs.kumomta.com/reference/http/kumod/schemas/Recipient/). HTTP
 Basic auth is validated by the policy's `http_server_validate_auth_basic` hook

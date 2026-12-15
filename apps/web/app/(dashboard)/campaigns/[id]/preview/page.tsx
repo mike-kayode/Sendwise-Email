@@ -4,14 +4,14 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Monitor, Send, Smartphone, Calendar } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { EmailPreview } from "@/components/email-preview";
 import { PageHeader } from "@/components/page-header";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/badge";
-import { apiFetch, type Campaign, type CampaignValidation } from "@/lib/auth";
+import { apiFetch, type Campaign, type CampaignPreflight, type CampaignValidation } from "@/lib/auth";
 import { formatDateTime } from "@/lib/utils";
 import { useToast } from "@/components/ui/use-toast";
 
@@ -43,6 +43,9 @@ export default function CampaignPreviewPage() {
   const [scheduleAt, setScheduleAt] = useState("");
   const [sending, setSending] = useState(false);
   const [scheduling, setScheduling] = useState(false);
+  const [splitAcrossDays, setSplitAcrossDays] = useState(false);
+  const [deadlineHours, setDeadlineHours] = useState(12);
+  const [savingDeadline, setSavingDeadline] = useState(false);
 
   const campaignQuery = useQuery({
     queryKey: ["campaign", id],
@@ -51,6 +54,11 @@ export default function CampaignPreviewPage() {
   const validationQuery = useQuery({
     queryKey: ["campaign-validation", id],
     queryFn: async () => apiFetch<CampaignValidation>(`/campaigns/${id}/validate`, { method: "POST" }),
+  });
+  const preflightQuery = useQuery({
+    queryKey: ["campaign-preflight", id],
+    queryFn: async () => apiFetch<CampaignPreflight>(`/campaigns/${id}/preflight`),
+    enabled: Boolean(campaignQuery.data),
   });
   const listsQuery = useQuery({
     queryKey: ["lists"],
@@ -73,18 +81,48 @@ export default function CampaignPreviewPage() {
 
   const campaign = campaignQuery.data;
   const validation = validationQuery.data;
+  const preflight = preflightQuery.data;
+
+  useEffect(() => {
+    if (campaign?.delivery_deadline_hours) setDeadlineHours(campaign.delivery_deadline_hours);
+  }, [campaign?.delivery_deadline_hours, campaign?.id]);
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["campaign", id] });
     void queryClient.invalidateQueries({ queryKey: ["campaign-validation", id] });
+    void queryClient.invalidateQueries({ queryKey: ["campaign-preflight", id] });
+  };
+
+  const saveDeadline = async () => {
+    if (!campaign || !Number.isInteger(deadlineHours) || deadlineHours < 1 || deadlineHours > 720) return;
+    setSavingDeadline(true);
+    try {
+      await apiFetch<Campaign>(`/campaigns/${campaign.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ delivery_deadline_hours: deadlineHours }),
+      });
+      toast({ title: "Deadline updated", description: `Campaign delivery must finish within ${deadlineHours} hour(s).` });
+      refresh();
+    } catch (error) {
+      toast({
+        title: "Could not update deadline",
+        description: error instanceof Error ? error.message : "Unknown error",
+        variant: "destructive",
+      });
+    } finally {
+      setSavingDeadline(false);
+    }
   };
 
   const handleSendNow = async () => {
     if (!campaign) return;
-    if (!window.confirm(`Send "${campaign.name}" to all of its recipients now? This cannot be undone.`)) return;
+    if (!window.confirm(`Send "${campaign.name}" to its eligible recipients now? This cannot be undone.`)) return;
     setSending(true);
     try {
-      const plan = await apiFetch<{ send_today: number; queued_later: number }>(`/campaigns/${campaign.id}/send`, { method: "POST" });
+      const plan = await apiFetch<{ send_today: number; queued_later: number }>(`/campaigns/${campaign.id}/send`, {
+        method: "POST",
+        body: JSON.stringify({ split_across_days: splitAcrossDays }),
+      });
       toast({
         title: "Campaign sending",
         description: `${plan.send_today.toLocaleString()} will go out today; ${plan.queued_later.toLocaleString()} are queued for later warm-up days.`,
@@ -300,6 +338,61 @@ export default function CampaignPreviewPage() {
             </CardHeader>
             <CardContent className="space-y-3">
               {isSendable ? (
+                <div className="rounded-lg border border-slate-200 p-3">
+                  <label htmlFor="delivery-deadline-hours" className="block text-xs font-medium text-slate-700">
+                    Delivery deadline (hours)
+                  </label>
+                  <div className="mt-2 flex gap-2">
+                    <Input
+                      id="delivery-deadline-hours"
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={deadlineHours}
+                      onChange={(event) => setDeadlineHours(Number(event.target.value))}
+                    />
+                    <Button
+                      variant="secondary"
+                      onClick={saveDeadline}
+                      disabled={savingDeadline || deadlineHours === campaign.delivery_deadline_hours || deadlineHours < 1 || deadlineHours > 720}
+                    >
+                      {savingDeadline ? "Saving…" : "Save"}
+                    </Button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">Choose 1–720 hours; the default is 12 hours.</p>
+                </div>
+              ) : null}
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                <p className="font-semibold text-slate-800">Delivery estimate</p>
+                {preflightQuery.isLoading ? (
+                  <p className="mt-1 text-slate-500">Estimating recipients and delivery time…</p>
+                ) : preflightQuery.error ? (
+                  <p role="alert" className="mt-1 text-rose-700">Estimate unavailable: {preflightQuery.error.message}</p>
+                ) : preflight ? (
+                  <>
+                    <p className="mt-1 text-slate-600">
+                      {preflight.recipient_count.toLocaleString()} eligible recipients; estimated completion{" "}
+                      {formatDateTime(preflight.estimated_completion_at)} across about {preflight.warmup_days} warm-up day(s).
+                    </p>
+                    <p className={preflight.can_finish_before_deadline ? "mt-1 text-emerald-700" : "mt-1 text-amber-700"}>
+                      Deadline: {formatDateTime(preflight.deadline_at)}
+                      {preflight.can_finish_before_deadline ? " — estimate is within the deadline." : " — estimate exceeds the deadline."}
+                    </p>
+                    {!preflight.can_finish_before_deadline ? (
+                      <label className="mt-3 flex items-start gap-2 text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={splitAcrossDays}
+                          onChange={(event) => setSplitAcrossDays(event.target.checked)}
+                          className="mt-0.5"
+                        />
+                        <span>Automatically spread sending across days and extend this campaign’s deadline to fit the estimate.</span>
+                      </label>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+              {isSendable ? (
                 <>
                   <div className="space-y-2">
                     <label htmlFor="schedule-at" className="block text-xs font-medium text-slate-600">
@@ -323,7 +416,9 @@ export default function CampaignPreviewPage() {
                   <Button
                     className="w-full"
                     onClick={handleSendNow}
-                    disabled={sending || (validation !== undefined && !validation.valid)}
+                    disabled={sending || (validation !== undefined && !validation.valid) ||
+                      preflightQuery.isLoading || !preflight ||
+                      (!preflight.can_finish_before_deadline && !splitAcrossDays)}
                   >
                     <Send className="h-4 w-4" /> {sending ? "Sending..." : "Send now"}
                   </Button>

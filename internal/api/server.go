@@ -354,6 +354,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/campaigns/{id}/resume", protect(s.resumeCampaign, campaignManagers...))
 	mux.Handle("POST /api/v1/campaigns/{id}/cancel", protect(s.cancelCampaign, campaignManagers...))
 	mux.Handle("POST /api/v1/campaigns/{id}/retry-failed", protect(s.retryFailedCampaignRecipients, auth.RoleOwner, auth.RoleAdmin))
+	mux.Handle("POST /api/v1/campaigns/{id}/resend-undelivered", protect(s.resendUndeliveredCampaign, auth.RoleOwner, auth.RoleAdmin))
 
 	mux.Handle("GET /api/v1/domains", protect(s.listDomains))
 	mux.Handle("POST /api/v1/domains", protect(s.createDomain, domainManagers...))
@@ -385,6 +386,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /api/v1/analytics/overview", protect(s.analyticsOverview))
 	mux.Handle("GET /api/v1/analytics/campaigns/{id}", protect(s.campaignReport))
+	mux.Handle("GET /api/v1/campaigns/{id}/health", protect(s.campaignHealth))
 	mux.Handle("GET /api/v1/campaigns/{id}/recipients", protect(s.listCampaignRecipients))
 	mux.Handle("GET /api/v1/campaigns/{id}/recipients/{recipientId}/activity", protect(s.getCampaignRecipientActivity))
 	mux.Handle("GET /api/v1/campaigns/{id}/recipients/{recipientId}/journey", protect(s.getCampaignRecipientJourney))

@@ -688,24 +688,32 @@ func (s *Server) calculateCampaignPreflight(ctx context.Context, c *campaign) (*
 	if snapshotCount > 0 {
 		countsSQL = `
 			SELECT
-				count(*) FILTER (WHERE lower(split_part(email, '@', 2)) IN ('gmail.com', 'googlemail.com')),
-				count(*) FILTER (WHERE lower(split_part(email, '@', 2)) LIKE 'yahoo.%'
-					OR lower(split_part(email, '@', 2)) IN ('ymail.com', 'rocketmail.com', 'aol.com', 'aim.com')),
-				count(*) FILTER (WHERE lower(split_part(email, '@', 2)) LIKE 'outlook.%'
-					OR lower(split_part(email, '@', 2)) LIKE 'hotmail.%'
-					OR lower(split_part(email, '@', 2)) LIKE 'live.%'
-					OR lower(split_part(email, '@', 2)) IN ('msn.com')),
+				count(*) FILTER (WHERE lower(split_part(c.email, '@', 2)) IN ('gmail.com', 'googlemail.com')),
+				count(*) FILTER (WHERE lower(split_part(c.email, '@', 2)) LIKE 'yahoo.%'
+					OR lower(split_part(c.email, '@', 2)) IN ('ymail.com', 'rocketmail.com', 'aol.com', 'aim.com')),
+				count(*) FILTER (WHERE lower(split_part(c.email, '@', 2)) LIKE 'outlook.%'
+					OR lower(split_part(c.email, '@', 2)) LIKE 'hotmail.%'
+					OR lower(split_part(c.email, '@', 2)) LIKE 'live.%'
+					OR lower(split_part(c.email, '@', 2)) IN ('msn.com')),
 				count(*) FILTER (WHERE NOT (
-					lower(split_part(email, '@', 2)) IN ('gmail.com', 'googlemail.com')
-					OR lower(split_part(email, '@', 2)) LIKE 'yahoo.%'
-					OR lower(split_part(email, '@', 2)) IN ('ymail.com', 'rocketmail.com', 'aol.com', 'aim.com')
-					OR lower(split_part(email, '@', 2)) LIKE 'outlook.%'
-					OR lower(split_part(email, '@', 2)) LIKE 'hotmail.%'
-					OR lower(split_part(email, '@', 2)) LIKE 'live.%'
-					OR lower(split_part(email, '@', 2)) = 'msn.com'
+					lower(split_part(c.email, '@', 2)) IN ('gmail.com', 'googlemail.com')
+					OR lower(split_part(c.email, '@', 2)) LIKE 'yahoo.%'
+					OR lower(split_part(c.email, '@', 2)) IN ('ymail.com', 'rocketmail.com', 'aol.com', 'aim.com')
+					OR lower(split_part(c.email, '@', 2)) LIKE 'outlook.%'
+					OR lower(split_part(c.email, '@', 2)) LIKE 'hotmail.%'
+					OR lower(split_part(c.email, '@', 2)) LIKE 'live.%'
+					OR lower(split_part(c.email, '@', 2)) = 'msn.com'
 				))
-			FROM campaign_recipients
-			WHERE campaign_id = $1::uuid AND organization_id = $2::uuid
+			FROM campaign_recipients r
+			JOIN contacts c
+			  ON c.id = r.contact_id AND c.organization_id = r.organization_id
+			 AND c.status = 'subscribed'::text
+			WHERE r.campaign_id = $1::uuid AND r.organization_id = $2::uuid
+			  AND NOT EXISTS (
+			      SELECT 1 FROM suppressions sup
+			      WHERE sup.organization_id = c.organization_id
+			        AND lower(sup.email) = lower(c.email)
+			  )
 		`
 	} else {
 		predicate := ""
@@ -791,15 +799,26 @@ func (s *Server) calculateCampaignPreflight(ctx context.Context, c *campaign) (*
 		additionalDays = int((leftAfterToday + int64(dailyCap) - 1) / int64(dailyCap))
 	}
 
-	providerRate := float64(max(s.cfg.RecipientDomainDefault, 1))
-	if s.cfg.CampaignTransport == "kumomta" {
-		providerRate = 1
-		if s.cfg.KumoInjectRate > 0 && float64(s.cfg.KumoInjectRate) < providerRate {
-			providerRate = float64(s.cfg.KumoInjectRate)
-		}
-	}
 	maxProviderSeconds := float64(0)
-	for _, count := range providerCounts {
+	for provider, count := range providerCounts {
+		providerRate := float64(max(s.cfg.RecipientDomainDefault, 1))
+		domain := map[string]string{
+			"gmail": "gmail.com", "yahoo": "yahoo.com", "outlook": "outlook.com",
+		}[provider]
+		if configured := s.cfg.RecipientDomainRates[domain]; domain != "" && configured > 0 {
+			providerRate = float64(configured)
+		}
+		if s.cfg.CampaignTransport == "kumomta" {
+			shapingRate := 1.0
+			injectRate := s.cfg.KumoInjectRate
+			if injectRate <= 0 {
+				injectRate = 3
+			}
+			if float64(injectRate) < shapingRate {
+				shapingRate = float64(injectRate)
+			}
+			providerRate = min(providerRate, shapingRate)
+		}
 		seconds := float64(count) / providerRate
 		if seconds > maxProviderSeconds {
 			maxProviderSeconds = seconds
@@ -814,11 +833,15 @@ func (s *Server) calculateCampaignPreflight(ctx context.Context, c *campaign) (*
 	}
 	deadline := now.Add(time.Duration(deadlineHours) * time.Hour)
 	estimatedHours := int((estimated.Sub(now) + time.Hour - 1) / time.Hour)
+	warmupDays := additionalDays + 1
+	if total == 0 {
+		warmupDays = 0
+	}
 	return &campaignPreflight{
 		RecipientCount: total, ProviderCounts: providerCounts,
 		EstimatedCompletion: estimated, Deadline: deadline,
 		CanFinishBeforeLimit: !estimated.After(deadline),
-		WarmupDays:           additionalDays + 1,
+		WarmupDays:           warmupDays,
 		EstimatedHours:       estimatedHours,
 	}, nil
 }
@@ -850,6 +873,15 @@ func (s *Server) campaignWarmupCapacity(ctx context.Context, organizationID, sen
 func (s *Server) sendCampaign(w http.ResponseWriter, r *http.Request) {
 	orgID := s.organizationID(r)
 	campaignID := r.PathValue("id")
+	var sendOptions struct {
+		SplitAcrossDays bool `json:"split_across_days"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&sendOptions); err != nil {
+			httpx.Error(w, http.StatusBadRequest, "invalid_request", "Campaign send options must be valid JSON.")
+			return
+		}
+	}
 
 	c, err := s.loadCampaign(r.Context(), campaignID, orgID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -873,6 +905,38 @@ func (s *Server) sendCampaign(w http.ResponseWriter, r *http.Request) {
 	default:
 		httpx.Error(w, http.StatusConflict, "campaign_not_sendable", "The campaign is not in a sendable state.")
 		return
+	}
+	preflight, err := s.calculateCampaignPreflight(r.Context(), c)
+	if err != nil {
+		s.logger.Error("calculate campaign launch preflight", "error", err, "campaign_id", campaignID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not estimate campaign delivery.")
+		return
+	}
+	if !preflight.CanFinishBeforeLimit && !sendOptions.SplitAcrossDays {
+		httpx.Error(w, http.StatusConflict, "campaign_deadline_too_short",
+			"Estimated delivery exceeds this campaign's deadline. Review the estimate and choose to split delivery across days.")
+		return
+	}
+	if sendOptions.SplitAcrossDays && !preflight.CanFinishBeforeLimit {
+		requiredHours := preflight.EstimatedHours + 1
+		if requiredHours > 720 {
+			httpx.Error(w, http.StatusConflict, "campaign_estimate_exceeds_max_deadline",
+				"Estimated delivery exceeds the maximum 30-day campaign deadline.")
+			return
+		}
+		if _, err := s.pool.Exec(r.Context(), `
+			UPDATE campaigns
+			SET delivery_deadline_hours = GREATEST(delivery_deadline_hours, $3),
+			    updated_at = now()
+			WHERE id = $1::uuid AND organization_id = $2::uuid
+			  AND status IN ('draft'::text, 'ready'::text, 'scheduled'::text)
+		`, campaignID, orgID, requiredHours); err != nil {
+			s.logger.Error("extend campaign deadline for split delivery", "error", err, "campaign_id", campaignID)
+			httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not extend the campaign deadline.")
+			return
+		}
+		preflight.Deadline = time.Now().UTC().Add(time.Duration(requiredHours) * time.Hour)
+		preflight.CanFinishBeforeLimit = true
 	}
 	remainingToday, err := s.warmupRemainingToday(r.Context(), orgID, c.SenderEmail)
 	if err != nil {
@@ -911,6 +975,7 @@ func (s *Server) sendCampaign(w http.ResponseWriter, r *http.Request) {
 		"queued_jobs":  queued,
 		"send_today":   min(queued, remainingToday),
 		"queued_later": max(queued-min(queued, remainingToday), 0),
+		"preflight":    preflight,
 	})
 }
 

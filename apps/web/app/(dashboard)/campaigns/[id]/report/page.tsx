@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Download, Mail, MousePointerClick, Send, Users } from "lucide-react";
@@ -73,6 +73,7 @@ const pageSize = 25;
 
 export default function CampaignReportPage() {
   const { id } = useParams<{ id: string }>();
+  const router = useRouter();
   const { toast } = useToast();
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
@@ -84,10 +85,16 @@ export default function CampaignReportPage() {
   const [offset, setOffset] = useState(0);
   const [pageInput, setPageInput] = useState("1");
   const [selectedRecipient, setSelectedRecipient] = useState<RecipientRow | null>(null);
+  const [resending, setResending] = useState(false);
 
   const reportQuery = useQuery({
     queryKey: ["campaign-report", id],
     queryFn: async () => apiFetch<CampaignReport>(`/analytics/campaigns/${id}`),
+    refetchInterval: 30_000,
+  });
+  const healthQuery = useQuery({
+    queryKey: ["campaign-health", id],
+    queryFn: () => apiFetch<NonNullable<CampaignReport["health"]>>(`/campaigns/${id}/health`),
     refetchInterval: 30_000,
   });
   const recipientsQuery = useQuery({
@@ -155,6 +162,31 @@ export default function CampaignReportPage() {
   const events = report.events.by_type;
   const rates = report.rates;
   const journeyFunnel = report.journey?.funnel ?? {};
+  const health = healthQuery.data;
+
+  const resendUndelivered = async () => {
+    if (!window.confirm("Create and start a new campaign for eligible recipients who were not delivered or bounced?")) return;
+    setResending(true);
+    try {
+      const result = await apiFetch<{ campaign_id: string; queued_jobs: number }>(
+        `/campaigns/${id}/resend-undelivered`,
+        { method: "POST" },
+      );
+      toast({
+        title: "Undelivered resend started",
+        description: `${formatNumber(result.queued_jobs)} recipient(s) queued in a new campaign.`,
+      });
+      router.push(`/campaigns/${result.campaign_id}/report`);
+    } catch (error) {
+      toast({
+        title: "Could not resend undelivered recipients",
+        description: error instanceof Error ? error.message : "Unknown error",
+        variant: "destructive",
+      });
+    } finally {
+      setResending(false);
+    }
+  };
 
   const deferredCount = (journeyFunnel.deferred_by_sendwise ?? 0) + (journeyFunnel.deferred_by_recipient ?? 0);
   const funnel = [
@@ -260,6 +292,16 @@ export default function CampaignReportPage() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {campaign ? <CampaignRetryFailedButton campaign={campaign} /> : null}
+            {campaign?.status === "completed" ? (
+              <button
+                type="button"
+                onClick={() => void resendUndelivered()}
+                disabled={resending}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Send className="h-4 w-4" /> {resending ? "Starting resend…" : "Re-send undelivered"}
+              </button>
+            ) : null}
             <button
               onClick={handleExport}
               className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white px-4 text-sm font-medium text-slate-900 ring-1 ring-inset ring-slate-200 hover:bg-slate-50"
@@ -276,12 +318,53 @@ export default function CampaignReportPage() {
         <span>{campaign?.subject}</span>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-7">
         <StatCard label="Recipients" value={recipientTotal} icon={<Users className="h-4 w-4" />} />
         <StatCard label="Submitted" value={byStatus.submitted ?? 0} icon={<Send className="h-4 w-4" />} />
+        <StatCard label="Delivered" value={report.summary?.delivered ?? 0} icon={<Mail className="h-4 w-4" />} />
+        <StatCard label="Bounced" value={report.summary?.bounced ?? events.bounced ?? 0} icon={<Mail className="h-4 w-4" />} />
+        <StatCard label="Cancelled by deadline" value={report.summary?.cancelled_by_deadline ?? 0} icon={<Users className="h-4 w-4" />} />
         <StatCard label="Open rate" value={`${rates.open_rate}%`} valueIsNumber={false} icon={<Mail className="h-4 w-4" />} />
         <StatCard label="Click rate" value={`${rates.click_rate}%`} valueIsNumber={false} icon={<MousePointerClick className="h-4 w-4" />} />
       </div>
+
+      <Card className="mt-5">
+        <CardHeader>
+          <CardTitle>Campaign health</CardTitle>
+          <CardDescription>Live delivery and KumoMTA queue indicators; refreshed every 30 seconds.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {healthQuery.isLoading ? <p className="text-sm text-slate-500">Loading delivery health…</p> : null}
+          {healthQuery.error ? <p role="alert" className="text-sm text-rose-700">Health status unavailable: {healthQuery.error.message}</p> : null}
+          {health ? (
+            <>
+              {health.no_delivery_alert ? (
+                <p role="alert" className="mb-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-medium text-amber-900">
+                  No recipient-server delivery has been recorded in the last 15 minutes while messages remain undelivered.
+                </p>
+              ) : null}
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
+                {[
+                  ["Injected", health.injected],
+                  ["In KumoMTA queue", health.kumomta_queue],
+                  ["Delivered", health.delivered],
+                  ["Bounced", health.bounced],
+                  ["Deferred", health.deferred],
+                  ["Webhook backlog", health.webhook_backlog_size],
+                  ["Oldest undelivered age", `${Math.floor(health.oldest_undelivered_age_seconds / 3600)}h ${Math.floor((health.oldest_undelivered_age_seconds % 3600) / 60)}m`],
+                ].map(([label, value]) => (
+                  <div key={String(label)}>
+                    <p className="text-xs text-slate-500">{label}</p>
+                    <p className="mt-1 font-semibold tabular-nums text-slate-900">
+                      {typeof value === "number" ? formatNumber(value) : value}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </CardContent>
+      </Card>
 
       <div className="mt-5 grid gap-5 lg:grid-cols-3">
         <Card className="lg:col-span-2">

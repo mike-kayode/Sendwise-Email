@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/khayode/email-platform/internal/httpx"
 )
 
@@ -159,10 +160,15 @@ func (s *Server) campaignReport(w http.ResponseWriter, r *http.Request) {
 		topLinks = append(topLinks, stat)
 	}
 
-	var delivered, uniqueOpens, openEvents, uniqueClicks, clickEvents, failed, unsubscribes, complaints int64
+	var delivered, bounced, cancelledByDeadline int64
+	var uniqueOpens, openEvents, uniqueClicks, clickEvents, failed, unsubscribes, complaints int64
 	if err := s.pool.QueryRow(r.Context(), `
 		SELECT
-			count(*) FILTER (WHERE delivery_status IN ('submitted', 'accepted', 'delivered')),
+			count(*) FILTER (
+			    WHERE delivery_status = 'delivered'
+			       OR journey_status = 'accepted_by_recipient_server'
+			),
+			count(*) FILTER (WHERE delivery_status = 'bounced'),
 			count(*) FILTER (WHERE open_count > 0),
 			COALESCE(sum(open_count), 0),
 			count(*) FILTER (WHERE click_count > 0),
@@ -173,11 +179,21 @@ func (s *Server) campaignReport(w http.ResponseWriter, r *http.Request) {
 		FROM campaign_recipient_tracking
 		WHERE organization_id = $1 AND campaign_id = $2
 	`, orgID, campaignID).Scan(
-		&delivered, &uniqueOpens, &openEvents, &uniqueClicks, &clickEvents,
+		&delivered, &bounced, &uniqueOpens, &openEvents, &uniqueClicks, &clickEvents,
 		&failed, &unsubscribes, &complaints,
 	); err != nil {
 		s.logger.Error("load recipient tracking summary", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not load recipient tracking summary.")
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), `
+		SELECT count(*)::bigint
+		FROM delivery_jobs
+		WHERE organization_id = $1::uuid AND campaign_id = $2::uuid
+		  AND status = 'cancelled'::text AND last_error = 'deadline'::text
+	`, orgID, campaignID).Scan(&cancelledByDeadline); err != nil {
+		s.logger.Error("count campaign deadline cancellations", "error", err, "campaign_id", campaignID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not load deadline cancellation totals.")
 		return
 	}
 
@@ -252,19 +268,145 @@ func (s *Server) campaignReport(w http.ResponseWriter, r *http.Request) {
 			"delivered_rate": percent(delivered, totalRecipients),
 		},
 		"summary": map[string]int64{
-			"total_recipients": totalRecipients,
-			"sent":             delivered,
-			"delivered":        delivered,
-			"unique_opens":     uniqueOpens,
-			"open_events":      openEvents,
-			"unique_clicks":    uniqueClicks,
-			"click_events":     clickEvents,
-			"failed":           failed,
-			"unsubscribes":     unsubscribes,
-			"complaints":       complaints,
+			"total_recipients":      totalRecipients,
+			"sent":                  delivered,
+			"delivered":             delivered,
+			"bounced":               bounced,
+			"cancelled_by_deadline": cancelledByDeadline,
+			"unique_opens":          uniqueOpens,
+			"open_events":           openEvents,
+			"unique_clicks":         uniqueClicks,
+			"click_events":          clickEvents,
+			"failed":                failed,
+			"unsubscribes":          unsubscribes,
+			"complaints":            complaints,
 		},
 		"top_links": topLinks,
 	})
+}
+
+type campaignHealthResponse struct {
+	Injected             int64      `json:"injected"`
+	KumoMTAQueue         int64      `json:"kumomta_queue"`
+	Delivered            int64      `json:"delivered"`
+	Bounced              int64      `json:"bounced"`
+	Deferred             int64      `json:"deferred"`
+	WebhookBacklogSize   int64      `json:"webhook_backlog_size"`
+	OldestUndeliveredAt  *time.Time `json:"oldest_undelivered_at"`
+	OldestUndeliveredAge int64      `json:"oldest_undelivered_age_seconds"`
+	LastDeliveryAt       *time.Time `json:"last_delivery_at"`
+	NoDeliveryAlert      bool       `json:"no_delivery_alert"`
+}
+
+func (s *Server) campaignHealth(w http.ResponseWriter, r *http.Request) {
+	campaignID := r.PathValue("id")
+	organizationID := s.organizationID(r)
+	if _, err := s.loadCampaign(r.Context(), campaignID, organizationID); errors.Is(err, pgx.ErrNoRows) {
+		httpx.Error(w, http.StatusNotFound, "campaign_not_found", "The campaign could not be found.")
+		return
+	} else if err != nil {
+		s.logger.Error("load campaign health", "error", err, "campaign_id", campaignID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not load campaign health.")
+		return
+	}
+
+	var result campaignHealthResponse
+	var activeUndelivered int64
+	if err := s.pool.QueryRow(r.Context(), `
+		SELECT
+			count(*) FILTER (WHERE dj.status = 'submitted'::text OR ledger.state = 'accepted'::text),
+			count(*) FILTER (WHERE ledger.state = 'accepted'::text
+			    AND NOT EXISTS (
+			        SELECT 1 FROM delivery_journey_events outcome
+			        WHERE outcome.delivery_job_id = dj.id
+			          AND outcome.source = 'kumomta_webhook'::text
+			          AND outcome.event_type IN (
+			              'accepted_by_recipient_server'::text, 'bounced'::text,
+			              'complained'::text, 'unsubscribed'::text, 'opened'::text, 'clicked'::text
+			          )
+			    )),
+			count(*) FILTER (WHERE crt.delivery_status = 'delivered'::text
+			    OR EXISTS (
+			        SELECT 1 FROM delivery_journey_events outcome
+			        WHERE outcome.delivery_job_id = dj.id
+			          AND outcome.source = 'kumomta_webhook'::text
+			          AND outcome.event_type = 'accepted_by_recipient_server'::text
+			    )),
+			count(*) FILTER (WHERE crt.delivery_status = 'bounced'::text
+			    OR EXISTS (
+			        SELECT 1 FROM delivery_journey_events outcome
+			        WHERE outcome.delivery_job_id = dj.id
+			          AND outcome.source = 'kumomta_webhook'::text
+			          AND outcome.event_type = 'bounced'::text
+			    )),
+			count(*) FILTER (WHERE dj.status = 'deferred'::text),
+			count(*) FILTER (WHERE dj.status IN (
+			    'queued'::text, 'processing'::text, 'submitted'::text, 'deferred'::text
+			) AND COALESCE(crt.delivery_status, ''::text) NOT IN ('delivered'::text, 'bounced'::text)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM delivery_journey_events outcome
+			      WHERE outcome.delivery_job_id = dj.id
+			        AND outcome.event_type IN (
+			            'accepted_by_recipient_server'::text, 'bounced'::text, 'complained'::text,
+			            'unsubscribed'::text, 'opened'::text, 'clicked'::text
+			        )
+			  )),
+			min(dj.created_at) FILTER (WHERE dj.status IN (
+			    'queued'::text, 'processing'::text, 'submitted'::text, 'deferred'::text
+			) AND COALESCE(crt.delivery_status, ''::text) NOT IN ('delivered'::text, 'bounced'::text)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM delivery_journey_events outcome
+			      WHERE outcome.delivery_job_id = dj.id
+			        AND outcome.event_type IN (
+			            'accepted_by_recipient_server'::text, 'bounced'::text, 'complained'::text,
+			            'unsubscribed'::text, 'opened'::text, 'clicked'::text
+			        )
+			  ))
+		FROM delivery_jobs dj
+		LEFT JOIN kumomta_submission_ledger ledger ON ledger.delivery_job_id = dj.id
+		LEFT JOIN campaign_recipient_tracking crt ON crt.delivery_job_id = dj.id
+		WHERE dj.organization_id = $1::uuid AND dj.campaign_id = $2::uuid
+	`, organizationID, campaignID).Scan(
+		&result.Injected, &result.KumoMTAQueue, &result.Delivered, &result.Bounced,
+		&result.Deferred, &activeUndelivered, &result.OldestUndeliveredAt,
+	); err != nil {
+		s.logger.Error("query campaign delivery health", "error", err, "campaign_id", campaignID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not load campaign health.")
+		return
+	}
+	if err := s.pool.QueryRow(r.Context(), `
+		SELECT count(*)::bigint FROM kumomta_webhook_batches
+	`).Scan(&result.WebhookBacklogSize); err != nil {
+		s.logger.Error("count KumoMTA webhook backlog", "error", err, "campaign_id", campaignID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not load webhook backlog health.")
+		return
+	}
+	var lastDelivery pgtype.Timestamptz
+	if err := s.pool.QueryRow(r.Context(), `
+		SELECT GREATEST(
+			(SELECT max(event_timestamp)
+			 FROM delivery_journey_events
+			 WHERE organization_id = $1::uuid AND campaign_id = $2::uuid
+			   AND event_type = 'accepted_by_recipient_server'::text),
+			(SELECT max(delivered_at)
+			 FROM campaign_recipient_tracking
+			 WHERE organization_id = $1::uuid AND campaign_id = $2::uuid)
+		)
+	`, organizationID, campaignID).Scan(&lastDelivery); err != nil {
+		s.logger.Error("load last campaign delivery time", "error", err, "campaign_id", campaignID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not load last delivery time.")
+		return
+	}
+	if lastDelivery.Valid {
+		value := lastDelivery.Time.UTC()
+		result.LastDeliveryAt = &value
+	}
+	if result.OldestUndeliveredAt != nil {
+		result.OldestUndeliveredAge = max(int64(time.Since(*result.OldestUndeliveredAt).Seconds()), 0)
+	}
+	result.NoDeliveryAlert = activeUndelivered > 0 &&
+		(result.LastDeliveryAt == nil || time.Since(*result.LastDeliveryAt) >= 15*time.Minute)
+	httpx.JSON(w, http.StatusOK, result)
 }
 
 func percent(numerator, denominator int64) float64 {
