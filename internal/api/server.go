@@ -347,6 +347,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /api/v1/campaigns/{id}", protect(s.updateCampaign, campaignEditors...))
 	mux.Handle("DELETE /api/v1/campaigns/{id}", protect(s.deleteCampaign, campaignManagers...))
 	mux.Handle("POST /api/v1/campaigns/{id}/validate", protect(s.validateCampaign, campaignEditors...))
+	mux.Handle("GET /api/v1/campaigns/{id}/preflight", protect(s.campaignPreflight))
 	mux.Handle("POST /api/v1/campaigns/{id}/schedule", protect(s.scheduleCampaign, campaignManagers...))
 	mux.Handle("POST /api/v1/campaigns/{id}/send", protect(s.sendCampaign, campaignManagers...))
 	mux.Handle("POST /api/v1/campaigns/{id}/pause", protect(s.pauseCampaign, campaignManagers...))

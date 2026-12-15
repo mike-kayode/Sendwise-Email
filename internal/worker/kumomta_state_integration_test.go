@@ -87,6 +87,51 @@ func TestKumoSubmissionStateTransitionsPostgres(t *testing.T) {
 	assertKumoAcceptedTrackingAndStats(t, ctx, pool, failure, 0, 0)
 }
 
+func TestKumoRetryAttemptLimitDeadLettersAndPreservesManualRetryPostgres(t *testing.T) {
+	pool := testutil.NewPostgres(t)
+	ctx := context.Background()
+	fixture := seedKumoStateJob(t, ctx, pool, "attempt-limit")
+	if _, err := pool.Exec(ctx, `
+		UPDATE delivery_jobs SET attempts = $2 WHERE id = $1::uuid
+	`, fixture.jobID, kumoRetryMaxAttempts-1); err != nil {
+		t.Fatalf("seed KumoMTA retry attempts: %v", err)
+	}
+
+	worker := &Worker{
+		cfg:    config.Config{CampaignTransport: "kumomta"},
+		pool:   pool,
+		logger: slog.Default(),
+	}
+	row := kumoStateJobRow(fixture)
+	row.Attempts = kumoRetryMaxAttempts - 1
+	if _, err := worker.handleSendFailure(ctx, row, &delivery.ProviderError{
+		Temporary: true,
+		Message:   "KumoMTA injection timed out",
+	}); err != nil {
+		t.Fatalf("dead-letter KumoMTA job at retry limit: %v", err)
+	}
+
+	var status, lastError, ledgerState, reason string
+	var attempts int
+	var deadLettered bool
+	if err := pool.QueryRow(ctx, `
+		SELECT dj.status, dj.attempts, dj.dead_lettered_at IS NOT NULL,
+		       dj.last_error, ledger.state, dlq.reason
+		FROM delivery_jobs dj
+		JOIN kumomta_submission_ledger ledger ON ledger.delivery_job_id = dj.id
+		JOIN dead_letter_queue dlq ON dlq.delivery_job_id = dj.id
+		WHERE dj.id = $1::uuid
+	`, fixture.jobID).Scan(&status, &attempts, &deadLettered, &lastError, &ledgerState, &reason); err != nil {
+		t.Fatalf("load KumoMTA attempt-limit state: %v", err)
+	}
+	if status != "failed" || attempts != kumoRetryMaxAttempts || !deadLettered ||
+		ledgerState != "retryable" || reason != "kumomta_retry_attempts_exceeded" ||
+		!strings.Contains(lastError, "KumoMTA injection timed out") {
+		t.Fatalf("KumoMTA attempt-limit state = %q/%d/dead-lettered:%t/ledger:%q/reason:%q/error:%q",
+			status, attempts, deadLettered, ledgerState, reason, lastError)
+	}
+}
+
 func TestReconcileDeliveryJourneysReapsProductionShapedKumoRowPostgres(t *testing.T) {
 	pool := testutil.NewPostgres(t)
 	ctx := context.Background()

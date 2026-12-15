@@ -40,9 +40,12 @@ func TestRetryFailedKumoCampaignRecipientsRequeuesOnlySafeFailures(t *testing.T)
 		recipientStatus string
 		priorEvent      string
 		suppressed      bool
+		deadLettered    bool
+		ledgerState     string
 	}
 	jobs := []retryJob{
-		{name: "eligible", contactStatus: "subscribed", jobStatus: "failed", recipientStatus: "failed", priorEvent: "failed"},
+		{name: "eligible", contactStatus: "subscribed", jobStatus: "failed", recipientStatus: "failed", priorEvent: "failed", ledgerState: "rejected"},
+		{name: "attempt-cap", contactStatus: "subscribed", jobStatus: "failed", recipientStatus: "failed", priorEvent: "failed", deadLettered: true, ledgerState: "retryable"},
 		{name: "suppressed", contactStatus: "subscribed", jobStatus: "failed", recipientStatus: "failed", suppressed: true},
 		{name: "unsubscribed", contactStatus: "unsubscribed", jobStatus: "failed", recipientStatus: "failed"},
 		{name: "already-accepted", contactStatus: "subscribed", jobStatus: "failed", recipientStatus: "failed", priorEvent: "accepted"},
@@ -67,20 +70,41 @@ func TestRetryFailedKumoCampaignRecipientsRequeuesOnlySafeFailures(t *testing.T)
 		`, owner.Organization.ID, campaignID, contactID, email, fixture.recipientStatus).Scan(&recipientID); err != nil {
 			t.Fatalf("insert %s campaign recipient: %v", fixture.name, err)
 		}
+		attempts := 4
+		if fixture.deadLettered {
+			attempts = 24
+		}
+		ledgerState := fixture.ledgerState
+		if ledgerState == "" {
+			ledgerState = "rejected"
+		}
 		if _, err := integrationPool.Exec(ctx, `
 			INSERT INTO delivery_jobs
 				(id, organization_id, campaign_id, contact_id, message_id, status,
-				 attempts, last_error, warmup_reserved_on)
+				 attempts, last_error, warmup_reserved_on, dead_lettered_at)
 			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::text, $6::text,
-			        4, 'KumoMTA rejected injection', CURRENT_DATE)
-		`, jobID, owner.Organization.ID, campaignID, contactID, "retry-"+jobID, fixture.jobStatus); err != nil {
+			        $7, 'KumoMTA retry limit reached', CURRENT_DATE,
+			        CASE WHEN $8::boolean THEN now() ELSE NULL END)
+		`, jobID, owner.Organization.ID, campaignID, contactID, "retry-"+jobID,
+			fixture.jobStatus, attempts, fixture.deadLettered); err != nil {
 			t.Fatalf("insert %s delivery job: %v", fixture.name, err)
 		}
 		if _, err := integrationPool.Exec(ctx, `
 			INSERT INTO kumomta_submission_ledger (delivery_job_id, payload_hash, state)
-			VALUES ($1::uuid, 'initial-payload-hash'::text, 'rejected'::text)
-		`, jobID); err != nil {
+			VALUES ($1::uuid, 'initial-payload-hash'::text, $2::text)
+		`, jobID, ledgerState); err != nil {
 			t.Fatalf("insert %s KumoMTA ledger row: %v", fixture.name, err)
+		}
+		if fixture.deadLettered {
+			if _, err := integrationPool.Exec(ctx, `
+				INSERT INTO dead_letter_queue
+					(organization_id, campaign_id, contact_id, delivery_job_id,
+					 reason, attempts, last_error)
+				VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid,
+				        'kumomta_retry_attempts_exceeded', $5, 'KumoMTA retry limit reached')
+			`, owner.Organization.ID, campaignID, contactID, jobID, attempts); err != nil {
+				t.Fatalf("insert %s dead-letter row: %v", fixture.name, err)
+			}
 		}
 		if fixture.priorEvent != "" {
 			if _, err := integrationPool.Exec(ctx, `
@@ -126,8 +150,8 @@ func TestRetryFailedKumoCampaignRecipientsRequeuesOnlySafeFailures(t *testing.T)
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatalf("decode retry result: %v", err)
 	}
-	if result.Retried != 1 {
-		t.Fatalf("retried = %d, want exactly one eligible job; response: %s", result.Retried, response.Body.String())
+	if result.Retried != 2 {
+		t.Fatalf("retried = %d, want both eligible jobs; response: %s", result.Retried, response.Body.String())
 	}
 
 	var campaignStatus string
@@ -172,6 +196,34 @@ func TestRetryFailedKumoCampaignRecipientsRequeuesOnlySafeFailures(t *testing.T)
 	}
 	if trackingStatus != "queued" || journeyStatus != "queued" {
 		t.Fatalf("retry tracking statuses = %q/%q, want queued/queued", trackingStatus, journeyStatus)
+	}
+	var retryJobStatus string
+	var retryAttempts int
+	var retryDeadLettered bool
+	var retryLedgerState string
+	if err := integrationPool.QueryRow(ctx, `
+		SELECT dj.status, dj.attempts, dj.dead_lettered_at IS NOT NULL, ledger.state
+		FROM delivery_jobs dj
+		JOIN kumomta_submission_ledger ledger ON ledger.delivery_job_id = dj.id
+		WHERE dj.id = $1::uuid
+	`, jobIDs["attempt-cap"]).Scan(
+		&retryJobStatus, &retryAttempts, &retryDeadLettered, &retryLedgerState,
+	); err != nil {
+		t.Fatalf("load retry-limit job state: %v", err)
+	}
+	if retryJobStatus != "queued" || retryAttempts != 0 || retryDeadLettered || retryLedgerState != "retryable" {
+		t.Fatalf("retry-limit job state = %q/%d/dead-lettered:%t/ledger:%q; want queued/0/not-dead-lettered/retryable",
+			retryJobStatus, retryAttempts, retryDeadLettered, retryLedgerState)
+	}
+	var unreplayedDeadLetters int
+	if err := integrationPool.QueryRow(ctx, `
+		SELECT count(*)::int FROM dead_letter_queue
+		WHERE delivery_job_id = $1::uuid AND replayed_at IS NULL
+	`, jobIDs["attempt-cap"]).Scan(&unreplayedDeadLetters); err != nil {
+		t.Fatalf("count un-replayed dead-letter rows: %v", err)
+	}
+	if unreplayedDeadLetters != 0 {
+		t.Fatalf("unreplayed dead-letter rows = %d, want 0", unreplayedDeadLetters)
 	}
 	var retryJourneyEvents int
 	if err := integrationPool.QueryRow(ctx, `

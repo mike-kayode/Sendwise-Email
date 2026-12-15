@@ -29,6 +29,8 @@ import (
 	"golang.org/x/time/rate"
 )
 
+const kumoRetryMaxAttempts = 24
+
 type Worker struct {
 	cfg       config.Config
 	pool      *pgxpool.Pool
@@ -115,11 +117,16 @@ func (w *Worker) deferWithoutAge(ctx context.Context, row *jobRow, delay time.Du
 	_, err := w.pool.Exec(ctx, `
 		UPDATE delivery_jobs
 		SET status = 'deferred', next_attempt_at = now() + $2::interval,
-		    failure_started_at = NULL, processing_started_at = NULL,
+		    failure_started_at = CASE
+		        WHEN $4::boolean THEN failure_started_at
+		        ELSE NULL
+		    END,
+		    processing_started_at = NULL,
 		    nats_publish_claimed_at = NULL, nats_published_at = NULL,
 		    last_error = $3, updated_at = now()
 		WHERE id = $1 AND status = 'processing'
-	`, row.ID, fmt.Sprintf("%f seconds", delay.Seconds()), reason)
+	`, row.ID, fmt.Sprintf("%f seconds", delay.Seconds()), reason,
+		w.cfg.CampaignTransport == "kumomta")
 	if err != nil {
 		return fmt.Errorf("defer delivery job without age limit: %w", err)
 	}
@@ -152,11 +159,15 @@ func (w *Worker) deferInfrastructureFailure(ctx context.Context, row *jobRow, se
 	_, err = tx.Exec(ctx, `
 		UPDATE delivery_jobs
 		SET status = 'deferred', next_attempt_at = $2,
-		    failure_started_at = NULL, processing_started_at = NULL,
+		    failure_started_at = CASE
+		        WHEN $4::boolean THEN COALESCE(failure_started_at, now())
+		        ELSE NULL
+		    END,
+		    processing_started_at = NULL,
 		    nats_publish_claimed_at = NULL, nats_published_at = NULL,
 		    last_error = $3, updated_at = now()
 		WHERE id = $1 AND status = 'processing'
-	`, row.ID, until, truncateError(sendErr))
+	`, row.ID, until, truncateError(sendErr), w.cfg.CampaignTransport == "kumomta")
 	if err != nil {
 		return fmt.Errorf("defer delivery after SMTP infrastructure failure: %w", err)
 	}
@@ -235,6 +246,7 @@ type jobRow struct {
 	ReplyTo             string
 	Content             []byte
 	CampaignStatus      string
+	CampaignDeadlineAt  pgtype.Timestamptz
 	TrackOpens          bool
 	TrackClicks         bool
 	Organization        string
@@ -286,6 +298,12 @@ func New(
 	}
 	if cfg.KumoInflightTimeout <= 0 {
 		cfg.KumoInflightTimeout = 30 * time.Minute
+	}
+	if cfg.CampaignDeliveryDeadline <= 0 {
+		cfg.CampaignDeliveryDeadline = 12 * time.Hour
+	}
+	if cfg.KumoRetryMaxAge <= 0 {
+		cfg.KumoRetryMaxAge = 72 * time.Hour
 	}
 	if cfg.DeliveryJourneyReconcileBatch < 1 || cfg.DeliveryJourneyReconcileBatch > 1000 {
 		cfg.DeliveryJourneyReconcileBatch = 100
@@ -414,6 +432,12 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 	if row.CampaignStatus == "cancelled" || row.CampaignStatus == "failed" {
 		return 0, w.cancelPendingJob(ctx, row, "campaign_"+row.CampaignStatus)
 	}
+	if row.CampaignDeadlineAt.Valid && !time.Now().Before(row.CampaignDeadlineAt.Time) {
+		if _, err := w.expireCampaignDeadlines(ctx, row.CampaignID); err != nil {
+			return time.Minute, err
+		}
+		return 0, nil
+	}
 	if row.CampaignStatus == "paused" {
 		return 0, w.deferWithoutAge(ctx, row, time.Minute, "campaign paused")
 	}
@@ -433,6 +457,29 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 	}
 	if suppressed {
 		return 0, w.cancelPendingJob(ctx, row, "suppressed")
+	}
+
+	maxMessageAge := w.cfg.MaxMessageAge
+	if w.cfg.CampaignTransport == "kumomta" {
+		maxMessageAge = w.cfg.KumoRetryMaxAge
+	}
+	if row.FailureStartedAt.Valid && maxMessageAge > 0 &&
+		time.Since(row.FailureStartedAt.Time) > maxMessageAge {
+		if err := w.releaseWarmupReservation(ctx, row); err != nil {
+			return 30 * time.Second, err
+		}
+		reason := "message_expired"
+		if w.cfg.CampaignTransport == "kumomta" {
+			reason = "kumomta_retry_age_exceeded"
+		}
+		return 0, w.deadLetterJob(ctx, row, reason, fmt.Errorf("message exceeded retry age %s", maxMessageAge))
+	}
+	if w.cfg.CampaignTransport == "kumomta" && row.Attempts >= kumoRetryMaxAttempts {
+		if err := w.releaseWarmupReservation(ctx, row); err != nil {
+			return 30 * time.Second, err
+		}
+		return 0, w.deadLetterJob(ctx, row, "kumomta_retry_attempts_exceeded",
+			fmt.Errorf("message exceeded %d KumoMTA retry attempts", kumoRetryMaxAttempts))
 	}
 
 	var ownerConflict bool
@@ -703,14 +750,6 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 	}
 
 	// Cap- and quota-deferred jobs clear this clock before they are resumed.
-	if row.FailureStartedAt.Valid && w.cfg.MaxMessageAge > 0 &&
-		time.Since(row.FailureStartedAt.Time) > w.cfg.MaxMessageAge {
-		if err := w.releaseWarmupReservation(ctx, row); err != nil {
-			return 30 * time.Second, err
-		}
-		return 0, w.deadLetterJob(ctx, row, "message_expired", fmt.Errorf("message exceeded max age %s", w.cfg.MaxMessageAge))
-	}
-
 	if allowed, until := w.smtpBreaker.Allow(time.Now()); !allowed {
 		return 0, w.deferWithoutAge(ctx, row, time.Until(until), "smtp circuit breaker open")
 	}
@@ -779,7 +818,7 @@ func (w *Worker) loadJob(ctx context.Context, jobID string) (*jobRow, error) {
 		       COALESCE(c.first_name, ''), COALESCE(c.last_name, ''),
 		       COALESCE(c.status, 'missing'), COALESCE(c.custom_fields, '{}'::jsonb),
 		       cp.subject, cp.preview_text, cp.sender_name, cp.sender_email,
-		       COALESCE(cp.reply_to, ''), cp.content, cp.status,
+		       COALESCE(cp.reply_to, ''), cp.content, cp.status, cp.delivery_deadline_at,
 		       cp.track_opens, cp.track_clicks, o.name,
 		       COALESCE(cp.sender_postal_address, ''),
 		       COALESCE(sp.company_name, ''), COALESCE(sp.street_address, ''),
@@ -805,7 +844,7 @@ func (w *Worker) loadJob(ctx context.Context, jobID string) (*jobRow, error) {
 		&row.Email, &row.FirstName, &row.LastName,
 		&row.ContactStatus, &row.CustomFields,
 		&row.Subject, &row.PreviewText, &row.SenderName, &row.SenderEmail,
-		&row.ReplyTo, &row.Content, &row.CampaignStatus,
+		&row.ReplyTo, &row.Content, &row.CampaignStatus, &row.CampaignDeadlineAt,
 		&row.TrackOpens, &row.TrackClicks, &row.Organization,
 		&row.SenderPostalAddress,
 		&row.SenderCompany, &row.SenderStreet, &row.SenderCity, &row.SenderRegion,
@@ -892,6 +931,12 @@ func (w *Worker) recordKumoSubmission(ctx context.Context, row *jobRow, transpor
 		FOR UPDATE OF dj, ledger
 	`, row.ID).Scan(&jobStatus, &ledgerState); err != nil {
 		return fmt.Errorf("lock KumoMTA accepted-submission rows: %w", err)
+	}
+	if jobStatus == "cancelled" {
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit cancelled KumoMTA submission: %w", err)
+		}
+		return nil
 	}
 	if jobStatus == "submitted" && ledgerState == "accepted" {
 		return nil
@@ -1077,6 +1122,10 @@ func (w *Worker) handleSendFailure(ctx context.Context, row *jobRow, sendErr err
 		return 0, w.bounceJob(ctx, row, sendErr, bounceType, smtpCode)
 	}
 
+	if w.cfg.CampaignTransport == "kumomta" && attempts >= kumoRetryMaxAttempts {
+		return 0, w.deadLetterJob(ctx, row, "kumomta_retry_attempts_exceeded",
+			fmt.Errorf("message exceeded %d KumoMTA retry attempts: %w", kumoRetryMaxAttempts, sendErr))
+	}
 	if attempts >= row.MaxAttempts && w.cfg.CampaignTransport != "kumomta" {
 		return 0, w.deadLetterJob(ctx, row, "max_attempts_exceeded", sendErr)
 	}
@@ -1354,6 +1403,16 @@ func (w *Worker) deadLetterJob(ctx context.Context, row *jobRow, reason string, 
 	message := truncateError(cause)
 	if err := w.releaseCampaignQuotaTx(ctx, tx, row); err != nil {
 		return err
+	}
+	if w.cfg.CampaignTransport == "kumomta" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE kumomta_submission_ledger
+			SET state = 'retryable'::text, updated_at = now()
+			WHERE delivery_job_id = $1::uuid
+			  AND state IN ('in_flight'::text, 'rejected'::text)
+		`, row.ID); err != nil {
+			return fmt.Errorf("reset KumoMTA ledger for manual retry: %w", err)
+		}
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE delivery_jobs
@@ -1981,17 +2040,236 @@ func (w *Worker) cancelPendingJob(ctx context.Context, row *jobRow, reason strin
 	return nil
 }
 
+func (w *Worker) expireCampaignDeadlines(ctx context.Context, campaignID string) (int, error) {
+	rows, err := w.pool.Query(ctx, `
+		WITH candidates AS (
+			SELECT id, organization_id
+			FROM campaigns
+			WHERE status IN ('sending', 'paused')
+			  AND delivery_deadline_at <= now()
+			  AND deadline_cancelled_at IS NULL
+			  AND (
+			      deadline_cancel_attempted_at IS NULL
+			      OR deadline_cancel_attempted_at < now() - interval '5 minutes'
+			  )
+			  AND ($1::text = '' OR id::text = $1)
+			ORDER BY delivery_deadline_at, id
+			LIMIT 25
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE campaigns c
+		SET status = 'paused', deadline_cancel_attempted_at = now(), updated_at = now()
+		FROM candidates
+		WHERE c.id = candidates.id
+		RETURNING c.id::text, c.organization_id::text
+	`, campaignID)
+	if err != nil {
+		return 0, fmt.Errorf("claim campaigns past delivery deadline: %w", err)
+	}
+	type expiredCampaign struct {
+		id             string
+		organizationID string
+	}
+	var expired []expiredCampaign
+	for rows.Next() {
+		var item expiredCampaign
+		if err := rows.Scan(&item.id, &item.organizationID); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan campaign past delivery deadline: %w", err)
+		}
+		expired = append(expired, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("read campaigns past delivery deadline: %w", err)
+	}
+
+	cancelledTotal := 0
+	var firstErr error
+	for _, item := range expired {
+		if w.cfg.CampaignTransport == "kumomta" {
+			canceller, ok := w.transport.(delivery.CampaignQueueCanceller)
+			if !ok {
+				err := errors.New("KumoMTA campaign queue cancellation is not configured")
+				w.logger.Error("cancel expired KumoMTA campaign queue",
+					"campaign_id", item.id, "error", err)
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			cancelCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := canceller.CancelCampaign(cancelCtx, item.id)
+			cancel()
+			if err != nil {
+				w.logger.Error("cancel expired KumoMTA campaign queue",
+					"campaign_id", item.id, "error", err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("cancel KumoMTA campaign %s: %w", item.id, err)
+				}
+				continue
+			}
+		}
+
+		tx, err := w.pool.Begin(ctx)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("begin campaign deadline finalization: %w", err)
+			}
+			continue
+		}
+		var stillExpired bool
+		err = tx.QueryRow(ctx, `
+			SELECT status = 'paused' AND delivery_deadline_at <= now()
+			       AND deadline_cancelled_at IS NULL
+			FROM campaigns
+			WHERE id = $1::uuid AND organization_id = $2::uuid
+			FOR UPDATE
+		`, item.id, item.organizationID).Scan(&stillExpired)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("lock campaign deadline finalization: %w", err)
+			}
+			continue
+		}
+		if !stillExpired {
+			if err := tx.Commit(ctx); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("commit skipped campaign deadline: %w", err)
+			}
+			continue
+		}
+
+		var cancelled int
+		err = tx.QueryRow(ctx, `
+			WITH cancelled AS (
+				UPDATE delivery_jobs dj
+				SET status = 'cancelled', last_error = 'deadline',
+				    failure_started_at = NULL, processing_started_at = NULL,
+				    nats_publish_claimed_at = NULL, nats_published_at = NULL,
+				    updated_at = now()
+				WHERE dj.campaign_id = $1::uuid
+				  AND dj.organization_id = $2::uuid
+				  AND dj.status IN ('queued', 'processing', 'submitted', 'deferred')
+				  AND NOT EXISTS (
+				      SELECT 1 FROM delivery_journey_events e
+				      WHERE e.delivery_job_id = dj.id
+				        AND e.event_type IN (
+				            'accepted_by_recipient_server', 'bounced', 'complained',
+				            'unsubscribed'
+				        )
+				  )
+				  AND NOT EXISTS (
+				      SELECT 1 FROM message_events e
+				      WHERE e.delivery_job_id = dj.id
+				        AND e.event_type IN (
+				            'delivered', 'bounced', 'complained', 'unsubscribed'
+				        )
+				  )
+				RETURNING dj.id, dj.organization_id, dj.campaign_id, dj.contact_id
+			), recipients AS (
+				UPDATE campaign_recipients cr
+				SET status = 'skipped'
+				FROM cancelled
+				WHERE cr.campaign_id = cancelled.campaign_id
+				  AND cr.organization_id = cancelled.organization_id
+				  AND cr.contact_id = cancelled.contact_id
+				  AND cr.status IN ('pending', 'submitted')
+				RETURNING cr.id, cr.organization_id, cr.campaign_id, cr.contact_id
+			), recipient_tracking AS (
+				UPDATE campaign_recipient_tracking crt
+				SET delivery_status = 'cancelled', failed_at = NULL,
+				    journey_status = 'expired', journey_reason = 'deadline',
+				    journey_last_event_at = now(), journey_next_retry_at = NULL,
+				    updated_at = now()
+				FROM cancelled
+				WHERE crt.delivery_job_id = cancelled.id
+				  AND crt.organization_id = cancelled.organization_id
+				RETURNING crt.id, crt.organization_id, crt.campaign_id, crt.recipient_id,
+				          crt.contact_id, crt.delivery_job_id, crt.tracking_id
+			), journey_events AS (
+				INSERT INTO delivery_journey_events (
+					organization_id, campaign_id, recipient_id, contact_id, delivery_job_id,
+					event_type, source, source_event_id, event_timestamp, reason,
+					event_metadata, event_hash
+				)
+				SELECT organization_id, campaign_id, recipient_id, contact_id, delivery_job_id,
+				       'expired', 'sendwise', 'deadline:' || delivery_job_id::text, now(),
+				       'deadline', '{"reason":"deadline"}'::jsonb,
+				       md5(organization_id::text || ':' || delivery_job_id::text || ':journey:deadline')
+				FROM recipient_tracking
+				ON CONFLICT (organization_id, event_hash) DO NOTHING
+				RETURNING id
+			), message_events_inserted AS (
+				INSERT INTO message_events (
+					organization_id, campaign_id, contact_id, delivery_job_id, event_type, metadata
+				)
+				SELECT organization_id, campaign_id, contact_id, id, 'expired',
+				       '{"reason":"deadline"}'::jsonb
+				FROM cancelled
+				RETURNING id
+			), tracking_events AS (
+				INSERT INTO email_tracking_events (
+					organization_id, campaign_id, recipient_id, contact_id, delivery_job_id,
+					tracking_id, event_type, event_metadata, event_hash
+				)
+				SELECT organization_id, campaign_id, recipient_id, contact_id, delivery_job_id,
+				       tracking_id, 'expired', '{"reason":"deadline"}'::jsonb,
+				       md5(delivery_job_id::text || ':deadline-cancelled')
+				FROM recipient_tracking
+				ON CONFLICT DO NOTHING
+				RETURNING id
+			), finalized AS (
+				UPDATE campaigns
+				SET status = 'completed', completed_at = now(), deadline_cancelled_at = now(),
+				    updated_at = now()
+				WHERE id = $1::uuid AND organization_id = $2::uuid
+				RETURNING id
+			)
+			SELECT count(*)::int FROM cancelled
+		`, item.id, item.organizationID).Scan(&cancelled)
+		if err == nil {
+			err = tx.Commit(ctx)
+		} else {
+			_ = tx.Rollback(ctx)
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("finalize campaign delivery deadline: %w", err)
+			}
+			continue
+		}
+		cancelledTotal += cancelled
+		w.logger.Info("campaign delivery deadline reached",
+			"campaign_id", item.id, "cancelled_jobs", cancelled)
+	}
+	return cancelledTotal, firstErr
+}
+
 func (w *Worker) maybeCompleteCampaign(ctx context.Context, campaignID, organizationID string) {
 	if _, err := w.pool.Exec(ctx, `
 		UPDATE campaigns c
 		SET status = 'completed', completed_at = now(), updated_at = now()
 		WHERE c.id = $1 AND c.organization_id = $2 AND c.status = 'sending'
 		  AND NOT EXISTS (
-			  SELECT 1 FROM delivery_jobs dj
-			  WHERE dj.campaign_id = c.id
-			    AND dj.status IN ('queued', 'processing', 'deferred')
+			  SELECT 1
+			  FROM delivery_jobs dj
+			  LEFT JOIN campaign_recipient_tracking crt
+			    ON crt.delivery_job_id = dj.id AND crt.organization_id = dj.organization_id
+			  WHERE dj.campaign_id = c.id AND dj.organization_id = c.organization_id
+			    AND (
+			        dj.status IN ('queued', 'processing', 'deferred')
+			        OR (
+			            $3::boolean
+			            AND dj.status = 'submitted'
+			            AND COALESCE(crt.journey_status, '') NOT IN (
+			                'accepted_by_recipient_server', 'bounced', 'complained',
+			                'unsubscribed', 'expired', 'failed'
+			            )
+			        )
+			    )
 		  )
-	`, campaignID, organizationID); err != nil {
+	`, campaignID, organizationID, w.cfg.CampaignTransport == "kumomta"); err != nil {
 		w.logger.Warn("complete campaign", "campaign_id", campaignID, "error", err)
 	}
 }
@@ -2028,6 +2306,9 @@ func (w *Worker) schedulerLoop(ctx context.Context) {
 			w.reconcileDeliveryJourneys(ctx)
 		case <-ticker.C:
 			observability.QueuePolls.Inc()
+			if _, err := w.expireCampaignDeadlines(ctx, ""); err != nil {
+				w.logger.Error("expire campaigns past delivery deadline", "error", err)
+			}
 			resumed, err := w.campaigns.RepublishPendingWithStaleTimeout(ctx, 1000, w.cfg.NATSStalePublishTimeout)
 			if err != nil {
 				w.logger.Error("resume deferred delivery jobs", "error", err)

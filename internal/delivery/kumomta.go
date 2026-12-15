@@ -237,6 +237,47 @@ type kumoInjectResponse struct {
 	Errors           json.RawMessage `json:"errors"`
 }
 
+type kumoAdminBounceRequest struct {
+	Campaign       string `json:"campaign"`
+	Duration       string `json:"duration"`
+	Reason         string `json:"reason"`
+	SuppressLogging bool   `json:"suppress_logging"`
+}
+
+func (t *KumoTransport) CancelCampaign(ctx context.Context, campaignID string) error {
+	if strings.TrimSpace(campaignID) == "" {
+		return errors.New("KumoMTA campaign cancellation requires a campaign ID")
+	}
+	if !strings.HasSuffix(t.endpoint, "/api/inject/v1") {
+		return errors.New("KumoMTA injection URL does not support campaign cancellation")
+	}
+	payload, err := json.Marshal(kumoAdminBounceRequest{
+		Campaign:        campaignID,
+		Duration:        "72h",
+		Reason:          "Sendwise campaign delivery deadline reached",
+		SuppressLogging: true,
+	})
+	if err != nil {
+		return fmt.Errorf("encode KumoMTA campaign cancellation: %w", err)
+	}
+	endpoint := strings.TrimSuffix(t.endpoint, "/api/inject/v1") + "/api/admin/bounce/v1"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("create KumoMTA campaign cancellation request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.SetBasicAuth("sendwise", t.token)
+	response, err := t.client.Do(request)
+	if err != nil {
+		return fmt.Errorf("request KumoMTA campaign cancellation: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("KumoMTA campaign cancellation returned HTTP %d", response.StatusCode)
+	}
+	return nil
+}
+
 func (t *KumoTransport) Send(ctx context.Context, message Message) (*Result, error) {
 	if t.ledger == nil {
 		return nil, errors.New("KumoMTA submission ledger is not configured")

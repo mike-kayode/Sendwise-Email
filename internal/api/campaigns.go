@@ -20,37 +20,40 @@ import (
 const campaignColumns = `
 	id, organization_id, name, subject, preview_text, sender_name, sender_email, sender_identity_id,
 	COALESCE(reply_to, ''), list_id, segment_id, template_id, content, status,
-	recipient_count, track_opens, track_clicks, scheduled_at, started_at,
-	completed_at, paused_at, COALESCE(sender_postal_address, ''), created_at, updated_at
+	recipient_count, delivery_deadline_hours, track_opens, track_clicks, scheduled_at, started_at,
+	completed_at, paused_at, delivery_deadline_at,
+	COALESCE(sender_postal_address, ''), created_at, updated_at
 `
 
 type campaign struct {
-	ID                  string                `json:"id"`
-	OrganizationID      string                `json:"organization_id,omitempty"`
-	Name                string                `json:"name"`
-	Subject             string                `json:"subject"`
-	PreviewText         string                `json:"preview_text"`
-	SenderName          string                `json:"sender_name"`
-	SenderEmail         string                `json:"sender_email"`
-	SenderIdentityID    *string               `json:"sender_identity_id"`
-	ReplyTo             string                `json:"reply_to"`
-	SenderPostalAddress string                `json:"sender_postal_address"`
-	ListID              *string               `json:"list_id"`
-	SegmentID           *string               `json:"segment_id"`
-	TemplateID          *string               `json:"template_id"`
-	Content             json.RawMessage       `json:"content"`
-	Status              string                `json:"status"`
-	RecipientCount      int                   `json:"recipient_count"`
-	TrackOpens          bool                  `json:"track_opens"`
-	TrackClicks         bool                  `json:"track_clicks"`
-	ScheduledAt         *time.Time            `json:"scheduled_at"`
-	StartedAt           *time.Time            `json:"started_at"`
-	CompletedAt         *time.Time            `json:"completed_at"`
-	PausedAt            *time.Time            `json:"paused_at"`
-	CreatedAt           time.Time             `json:"created_at"`
-	UpdatedAt           time.Time             `json:"updated_at"`
-	Alerts              []campaignAlert       `json:"alerts,omitempty"`
-	DeliveryWait        *campaignDeliveryWait `json:"delivery_wait,omitempty"`
+	ID                    string                `json:"id"`
+	OrganizationID        string                `json:"organization_id,omitempty"`
+	Name                  string                `json:"name"`
+	Subject               string                `json:"subject"`
+	PreviewText           string                `json:"preview_text"`
+	SenderName            string                `json:"sender_name"`
+	SenderEmail           string                `json:"sender_email"`
+	SenderIdentityID      *string               `json:"sender_identity_id"`
+	ReplyTo               string                `json:"reply_to"`
+	SenderPostalAddress   string                `json:"sender_postal_address"`
+	ListID                *string               `json:"list_id"`
+	SegmentID             *string               `json:"segment_id"`
+	TemplateID            *string               `json:"template_id"`
+	Content               json.RawMessage       `json:"content"`
+	Status                string                `json:"status"`
+	RecipientCount        int                   `json:"recipient_count"`
+	DeliveryDeadlineHours int                   `json:"delivery_deadline_hours"`
+	TrackOpens            bool                  `json:"track_opens"`
+	TrackClicks           bool                  `json:"track_clicks"`
+	ScheduledAt           *time.Time            `json:"scheduled_at"`
+	StartedAt             *time.Time            `json:"started_at"`
+	CompletedAt           *time.Time            `json:"completed_at"`
+	PausedAt              *time.Time            `json:"paused_at"`
+	DeliveryDeadlineAt    *time.Time            `json:"delivery_deadline_at"`
+	CreatedAt             time.Time             `json:"created_at"`
+	UpdatedAt             time.Time             `json:"updated_at"`
+	Alerts                []campaignAlert       `json:"alerts,omitempty"`
+	DeliveryWait          *campaignDeliveryWait `json:"delivery_wait,omitempty"`
 }
 
 type campaignDeliveryWait struct {
@@ -72,8 +75,9 @@ func scanCampaign(row pgx.Row) (*campaign, error) {
 		&c.ID, &c.OrganizationID, &c.Name, &c.Subject, &c.PreviewText,
 		&c.SenderName, &c.SenderEmail, &c.SenderIdentityID, &c.ReplyTo, &c.ListID, &c.SegmentID,
 		&c.TemplateID, &content, &c.Status, &c.RecipientCount,
-		&c.TrackOpens, &c.TrackClicks, &c.ScheduledAt, &c.StartedAt,
-		&c.CompletedAt, &c.PausedAt, &c.SenderPostalAddress, &c.CreatedAt, &c.UpdatedAt,
+		&c.DeliveryDeadlineHours, &c.TrackOpens, &c.TrackClicks, &c.ScheduledAt, &c.StartedAt,
+		&c.CompletedAt, &c.PausedAt, &c.DeliveryDeadlineAt,
+		&c.SenderPostalAddress, &c.CreatedAt, &c.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -150,21 +154,22 @@ func (s *Server) listCampaigns(w http.ResponseWriter, r *http.Request) {
 }
 
 type campaignInput struct {
-	Name                string          `json:"name"`
-	Subject             string          `json:"subject"`
-	PreviewText         string          `json:"preview_text"`
-	SenderName          string          `json:"sender_name"`
-	SenderEmail         string          `json:"sender_email"`
-	SenderIdentityID    string          `json:"sender_identity_id"`
-	SenderPostalAddress string          `json:"sender_postal_address"`
-	ReplyTo             string          `json:"reply_to"`
-	ListID              string          `json:"list_id"`
-	SegmentID           string          `json:"segment_id"`
-	TemplateID          string          `json:"template_id"`
-	Content             json.RawMessage `json:"content"`
-	TrackOpens          *bool           `json:"track_opens"`
-	TrackClicks         *bool           `json:"track_clicks"`
-	ScheduledAt         *time.Time      `json:"scheduled_at"`
+	Name                  string          `json:"name"`
+	Subject               string          `json:"subject"`
+	PreviewText           string          `json:"preview_text"`
+	SenderName            string          `json:"sender_name"`
+	SenderEmail           string          `json:"sender_email"`
+	SenderIdentityID      string          `json:"sender_identity_id"`
+	SenderPostalAddress   string          `json:"sender_postal_address"`
+	ReplyTo               string          `json:"reply_to"`
+	ListID                string          `json:"list_id"`
+	SegmentID             string          `json:"segment_id"`
+	TemplateID            string          `json:"template_id"`
+	Content               json.RawMessage `json:"content"`
+	TrackOpens            *bool           `json:"track_opens"`
+	TrackClicks           *bool           `json:"track_clicks"`
+	ScheduledAt           *time.Time      `json:"scheduled_at"`
+	DeliveryDeadlineHours *int            `json:"delivery_deadline_hours"`
 }
 
 func (s *Server) createCampaign(w http.ResponseWriter, r *http.Request) {
@@ -176,6 +181,14 @@ func (s *Server) createCampaign(w http.ResponseWriter, r *http.Request) {
 	input.Name = strings.TrimSpace(input.Name)
 	if input.Name == "" {
 		httpx.Error(w, http.StatusBadRequest, "missing_name", "Campaign name is required.")
+		return
+	}
+	if input.DeliveryDeadlineHours == nil {
+		hours := campaignDeadlineHours(s.cfg.CampaignDeliveryDeadline)
+		input.DeliveryDeadlineHours = &hours
+	}
+	if *input.DeliveryDeadlineHours < 1 || *input.DeliveryDeadlineHours > 720 {
+		httpx.Error(w, http.StatusBadRequest, "invalid_delivery_deadline", "Delivery deadline must be between 1 hour and 30 days.")
 		return
 	}
 	if input.TemplateID != "" {
@@ -228,11 +241,12 @@ func (s *Server) createCampaign(w http.ResponseWriter, r *http.Request) {
 		INSERT INTO campaigns (
 			organization_id, created_by, name, subject, preview_text,
 			sender_name, sender_email, sender_identity_id, sender_postal_address, reply_to, list_id, segment_id,
-			template_id, content, track_opens, track_clicks, scheduled_at
+			template_id, content, track_opens, track_clicks, scheduled_at,
+			delivery_deadline_hours
 		)
 		VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11::uuid, $12::uuid,
-			$13::uuid, $14::jsonb, COALESCE($15, true), COALESCE($16, true), $17
+			$13::uuid, $14::jsonb, COALESCE($15, true), COALESCE($16, true), $17, $18
 		)
 		RETURNING `+campaignColumns,
 		s.organizationID(r), s.claims(r).Subject, input.Name,
@@ -241,6 +255,7 @@ func (s *Server) createCampaign(w http.ResponseWriter, r *http.Request) {
 		senderIdentityID, strings.TrimSpace(input.SenderPostalAddress), nullIfEmpty(input.ReplyTo),
 		nullIfEmpty(input.ListID), nullIfEmpty(input.SegmentID), nullIfEmpty(input.TemplateID),
 		[]byte(input.Content), input.TrackOpens, input.TrackClicks, input.ScheduledAt,
+		*input.DeliveryDeadlineHours,
 	))
 	if err != nil {
 		s.logger.Error("create campaign", "error", err)
@@ -319,21 +334,22 @@ func (s *Server) getCampaign(w http.ResponseWriter, r *http.Request) {
 }
 
 type campaignUpdateInput struct {
-	Name                *string         `json:"name"`
-	Subject             *string         `json:"subject"`
-	PreviewText         *string         `json:"preview_text"`
-	SenderName          *string         `json:"sender_name"`
-	SenderEmail         *string         `json:"sender_email"`
-	SenderIdentityID    *string         `json:"sender_identity_id"`
-	SenderPostalAddress *string         `json:"sender_postal_address"`
-	ReplyTo             *string         `json:"reply_to"`
-	ListID              *string         `json:"list_id"`
-	SegmentID           *string         `json:"segment_id"`
-	TemplateID          *string         `json:"template_id"`
-	Content             json.RawMessage `json:"content"`
-	TrackOpens          *bool           `json:"track_opens"`
-	TrackClicks         *bool           `json:"track_clicks"`
-	ScheduledAt         *time.Time      `json:"scheduled_at"`
+	Name                  *string         `json:"name"`
+	Subject               *string         `json:"subject"`
+	PreviewText           *string         `json:"preview_text"`
+	SenderName            *string         `json:"sender_name"`
+	SenderEmail           *string         `json:"sender_email"`
+	SenderIdentityID      *string         `json:"sender_identity_id"`
+	SenderPostalAddress   *string         `json:"sender_postal_address"`
+	ReplyTo               *string         `json:"reply_to"`
+	ListID                *string         `json:"list_id"`
+	SegmentID             *string         `json:"segment_id"`
+	TemplateID            *string         `json:"template_id"`
+	Content               json.RawMessage `json:"content"`
+	TrackOpens            *bool           `json:"track_opens"`
+	TrackClicks           *bool           `json:"track_clicks"`
+	ScheduledAt           *time.Time      `json:"scheduled_at"`
+	DeliveryDeadlineHours *int            `json:"delivery_deadline_hours"`
 }
 
 func (s *Server) updateCampaign(w http.ResponseWriter, r *http.Request) {
@@ -365,6 +381,11 @@ func (s *Server) updateCampaign(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "missing_name", "Campaign name is required.")
 		return
 	}
+	if input.DeliveryDeadlineHours != nil &&
+		(*input.DeliveryDeadlineHours < 1 || *input.DeliveryDeadlineHours > 720) {
+		httpx.Error(w, http.StatusBadRequest, "invalid_delivery_deadline", "Delivery deadline must be between 1 hour and 30 days.")
+		return
+	}
 
 	var content any
 	if len(input.Content) > 0 {
@@ -392,6 +413,7 @@ func (s *Server) updateCampaign(w http.ResponseWriter, r *http.Request) {
 		    track_opens = COALESCE($15, track_opens),
 		    track_clicks = COALESCE($16, track_clicks),
 		    scheduled_at = COALESCE($17, scheduled_at),
+		    delivery_deadline_hours = COALESCE($18, delivery_deadline_hours),
 		    updated_at = now()
 		WHERE id = $1 AND organization_id = $2
 		RETURNING `+campaignColumns,
@@ -399,6 +421,7 @@ func (s *Server) updateCampaign(w http.ResponseWriter, r *http.Request) {
 		input.Name, input.Subject, input.PreviewText, input.SenderName, input.SenderEmail,
 		input.SenderIdentityID, input.SenderPostalAddress, input.ReplyTo, input.ListID, input.SegmentID,
 		input.TemplateID, content, input.TrackOpens, input.TrackClicks, input.ScheduledAt,
+		input.DeliveryDeadlineHours,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		httpx.Error(w, http.StatusNotFound, "campaign_not_found", "The campaign could not be found.")
@@ -616,6 +639,214 @@ func (s *Server) scheduleCampaign(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, c)
 }
 
+type campaignPreflight struct {
+	RecipientCount       int64            `json:"recipient_count"`
+	ProviderCounts       map[string]int64 `json:"provider_counts"`
+	EstimatedCompletion  time.Time        `json:"estimated_completion_at"`
+	Deadline             time.Time        `json:"deadline_at"`
+	CanFinishBeforeLimit bool             `json:"can_finish_before_deadline"`
+	WarmupDays           int              `json:"warmup_days"`
+	EstimatedHours       int              `json:"estimated_hours"`
+}
+
+func (s *Server) campaignPreflight(w http.ResponseWriter, r *http.Request) {
+	c, err := s.loadCampaign(r.Context(), r.PathValue("id"), s.organizationID(r))
+	if errors.Is(err, pgx.ErrNoRows) {
+		httpx.Error(w, http.StatusNotFound, "campaign_not_found", "The campaign could not be found.")
+		return
+	}
+	if err != nil {
+		s.logger.Error("load campaign preflight", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not estimate campaign delivery.")
+		return
+	}
+	estimate, err := s.calculateCampaignPreflight(r.Context(), c)
+	if err != nil {
+		s.logger.Error("calculate campaign preflight", "error", err, "campaign_id", c.ID)
+		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not estimate campaign delivery.")
+		return
+	}
+	httpx.JSON(w, http.StatusOK, estimate)
+}
+
+func (s *Server) calculateCampaignPreflight(ctx context.Context, c *campaign) (*campaignPreflight, error) {
+	providerCounts := map[string]int64{"gmail": 0, "yahoo": 0, "outlook": 0, "generic": 0}
+	var listID any
+	if c.ListID != nil {
+		listID = *c.ListID
+	}
+	snapshotCount := int64(0)
+	if err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM campaign_recipients
+		WHERE campaign_id = $1::uuid AND organization_id = $2::uuid
+	`, c.ID, c.OrganizationID).Scan(&snapshotCount); err != nil {
+		return nil, fmt.Errorf("count campaign recipient snapshot: %w", err)
+	}
+
+	var countsSQL string
+	args := []any{c.ID, c.OrganizationID}
+	if snapshotCount > 0 {
+		countsSQL = `
+			SELECT
+				count(*) FILTER (WHERE lower(split_part(email, '@', 2)) IN ('gmail.com', 'googlemail.com')),
+				count(*) FILTER (WHERE lower(split_part(email, '@', 2)) LIKE 'yahoo.%'
+					OR lower(split_part(email, '@', 2)) IN ('ymail.com', 'rocketmail.com', 'aol.com', 'aim.com')),
+				count(*) FILTER (WHERE lower(split_part(email, '@', 2)) LIKE 'outlook.%'
+					OR lower(split_part(email, '@', 2)) LIKE 'hotmail.%'
+					OR lower(split_part(email, '@', 2)) LIKE 'live.%'
+					OR lower(split_part(email, '@', 2)) IN ('msn.com')),
+				count(*) FILTER (WHERE NOT (
+					lower(split_part(email, '@', 2)) IN ('gmail.com', 'googlemail.com')
+					OR lower(split_part(email, '@', 2)) LIKE 'yahoo.%'
+					OR lower(split_part(email, '@', 2)) IN ('ymail.com', 'rocketmail.com', 'aol.com', 'aim.com')
+					OR lower(split_part(email, '@', 2)) LIKE 'outlook.%'
+					OR lower(split_part(email, '@', 2)) LIKE 'hotmail.%'
+					OR lower(split_part(email, '@', 2)) LIKE 'live.%'
+					OR lower(split_part(email, '@', 2)) = 'msn.com'
+				))
+			FROM campaign_recipients
+			WHERE campaign_id = $1::uuid AND organization_id = $2::uuid
+		`
+	} else {
+		predicate := ""
+		if c.SegmentID != nil {
+			var rules []byte
+			if err := s.pool.QueryRow(ctx, `
+				SELECT rules FROM segments WHERE id = $1::uuid AND organization_id = $2::uuid
+			`, *c.SegmentID, c.OrganizationID).Scan(&rules); err != nil {
+				return nil, fmt.Errorf("load campaign segment rules: %w", err)
+			}
+			compiled, segmentArgs, err := segmentcontacts.CompileSegmentRules(rules, 3)
+			if err != nil {
+				return nil, fmt.Errorf("compile campaign segment: %w", err)
+			}
+			predicate = " AND " + compiled
+			args = append(args, segmentArgs...)
+		}
+		countsSQL = `
+			SELECT
+				count(*) FILTER (WHERE lower(split_part(c.email, '@', 2)) IN ('gmail.com', 'googlemail.com')),
+				count(*) FILTER (WHERE lower(split_part(c.email, '@', 2)) LIKE 'yahoo.%'
+					OR lower(split_part(c.email, '@', 2)) IN ('ymail.com', 'rocketmail.com', 'aol.com', 'aim.com')),
+				count(*) FILTER (WHERE lower(split_part(c.email, '@', 2)) LIKE 'outlook.%'
+					OR lower(split_part(c.email, '@', 2)) LIKE 'hotmail.%'
+					OR lower(split_part(c.email, '@', 2)) LIKE 'live.%'
+					OR lower(split_part(c.email, '@', 2)) = 'msn.com'),
+				count(*) FILTER (WHERE NOT (
+					lower(split_part(c.email, '@', 2)) IN ('gmail.com', 'googlemail.com')
+					OR lower(split_part(c.email, '@', 2)) LIKE 'yahoo.%'
+					OR lower(split_part(c.email, '@', 2)) IN ('ymail.com', 'rocketmail.com', 'aol.com', 'aim.com')
+					OR lower(split_part(c.email, '@', 2)) LIKE 'outlook.%'
+					OR lower(split_part(c.email, '@', 2)) LIKE 'hotmail.%'
+					OR lower(split_part(c.email, '@', 2)) LIKE 'live.%'
+					OR lower(split_part(c.email, '@', 2)) = 'msn.com'
+				))
+			FROM contacts c
+			WHERE c.organization_id = $2::uuid
+			  AND c.status = 'subscribed'
+			  AND ($1::uuid IS NULL OR EXISTS (
+			      SELECT 1 FROM contact_list_members m
+			      WHERE m.contact_id = c.id AND m.list_id = $1::uuid
+			        AND m.unsubscribed_at IS NULL
+			  ))
+			  AND NOT EXISTS (
+			      SELECT 1 FROM suppressions sup
+			      WHERE sup.organization_id = c.organization_id
+			        AND lower(sup.email) = lower(c.email)
+			  )
+		` + predicate
+		if listID == nil {
+			args[0] = nil
+		} else {
+			args[0] = listID
+		}
+	}
+	var gmail, yahoo, outlook, generic int64
+	if err := s.pool.QueryRow(ctx, countsSQL, args...).Scan(&gmail, &yahoo, &outlook, &generic); err != nil {
+		return nil, fmt.Errorf("count campaign recipients by provider: %w", err)
+	}
+	providerCounts["gmail"] = gmail
+	providerCounts["yahoo"] = yahoo
+	providerCounts["outlook"] = outlook
+	providerCounts["generic"] = generic
+	total := gmail + yahoo + outlook + generic
+
+	remainingToday, dailyCap, err := s.campaignWarmupCapacity(ctx, c.OrganizationID, c.SenderEmail)
+	if err != nil {
+		return nil, err
+	}
+	if dailyCap <= 0 {
+		dailyCap = s.cfg.MaxDailyEmails
+	}
+	if dailyCap <= 0 {
+		dailyCap = 10000
+	}
+	todayCapacity := remainingToday
+	if todayCapacity <= 0 {
+		todayCapacity = 0
+	}
+	leftAfterToday := max(total-todayCapacity, int64(0))
+	additionalDays := 0
+	if leftAfterToday > 0 {
+		additionalDays = int((leftAfterToday + int64(dailyCap) - 1) / int64(dailyCap))
+	}
+
+	providerRate := float64(max(s.cfg.RecipientDomainDefault, 1))
+	if s.cfg.CampaignTransport == "kumomta" {
+		providerRate = 1
+		if s.cfg.KumoInjectRate > 0 && float64(s.cfg.KumoInjectRate) < providerRate {
+			providerRate = float64(s.cfg.KumoInjectRate)
+		}
+	}
+	maxProviderSeconds := float64(0)
+	for _, count := range providerCounts {
+		seconds := float64(count) / providerRate
+		if seconds > maxProviderSeconds {
+			maxProviderSeconds = seconds
+		}
+	}
+	now := time.Now().UTC()
+	estimated := now.Add(time.Duration(additionalDays)*24*time.Hour +
+		time.Duration(maxProviderSeconds*float64(time.Second)))
+	deadlineHours := c.DeliveryDeadlineHours
+	if deadlineHours < 1 {
+		deadlineHours = campaignDeadlineHours(s.cfg.CampaignDeliveryDeadline)
+	}
+	deadline := now.Add(time.Duration(deadlineHours) * time.Hour)
+	estimatedHours := int((estimated.Sub(now) + time.Hour - 1) / time.Hour)
+	return &campaignPreflight{
+		RecipientCount: total, ProviderCounts: providerCounts,
+		EstimatedCompletion: estimated, Deadline: deadline,
+		CanFinishBeforeLimit: !estimated.After(deadline),
+		WarmupDays:           additionalDays + 1,
+		EstimatedHours:       estimatedHours,
+	}, nil
+}
+
+func (s *Server) campaignWarmupCapacity(ctx context.Context, organizationID, senderEmail string) (int64, int, error) {
+	domain := strings.ToLower(senderDomain(senderEmail))
+	if domain == "" {
+		return int64(s.cfg.MaxDailyEmails), s.cfg.MaxDailyEmails, nil
+	}
+	var domainID string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT id::text FROM sending_domains
+		WHERE organization_id = $1::uuid AND lower(domain) = $2
+		ORDER BY created_at LIMIT 1
+	`, organizationID, domain).Scan(&domainID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return int64(s.cfg.MaxDailyEmails), s.cfg.MaxDailyEmails, nil
+		}
+		return 0, 0, fmt.Errorf("find sending domain for campaign preflight: %w", err)
+	}
+	details, err := s.loadWarmupDetails(ctx, domainID, organizationID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("load sending-domain warm-up capacity: %w", err)
+	}
+	remaining := max(details.EffectiveCapToday-details.UsageToday.Reserved, 0)
+	return int64(remaining), details.EffectiveCapToday, nil
+}
+
 func (s *Server) sendCampaign(w http.ResponseWriter, r *http.Request) {
 	orgID := s.organizationID(r)
 	campaignID := r.PathValue("id")
@@ -712,6 +943,17 @@ func senderDomain(email string) string {
 		return ""
 	}
 	return domain
+}
+
+func campaignDeadlineHours(deadline time.Duration) int {
+	if deadline <= 0 {
+		return 12
+	}
+	hours := int((deadline + time.Hour - 1) / time.Hour)
+	if hours > 720 {
+		return 720
+	}
+	return hours
 }
 
 func (s *Server) pauseCampaign(w http.ResponseWriter, r *http.Request) {

@@ -83,6 +83,7 @@ func main() {
 	}
 
 	campaignService := campaigns.NewService(pool, publisher, logger, cfg.MaxDeliveryAttempts, cfg.RequireVerifiedDomain)
+	campaignService.SetDefaultDeliveryDeadline(cfg.CampaignDeliveryDeadline)
 	apiKeyService := auth.NewAPIKeyService(pool, logger)
 	server := api.New(cfg, pool, tokens, campaignService, apiKeyService, bus, logger)
 	if cfg.CampaignTransport == "kumomta" {

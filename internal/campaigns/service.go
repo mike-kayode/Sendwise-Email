@@ -39,6 +39,7 @@ type Service struct {
 	logger                *slog.Logger
 	maxAttempts           int
 	requireVerifiedDomain bool
+	defaultDeadline       time.Duration
 }
 
 type CampaignRef struct {
@@ -58,7 +59,16 @@ type messageIDPublisher interface {
 }
 
 func NewService(pool *pgxpool.Pool, publisher Publisher, logger *slog.Logger, maxAttempts int, requireVerifiedDomain bool) *Service {
-	return &Service{pool: pool, publisher: publisher, logger: logger, maxAttempts: maxAttempts, requireVerifiedDomain: requireVerifiedDomain}
+	return &Service{
+		pool: pool, publisher: publisher, logger: logger, maxAttempts: maxAttempts,
+		requireVerifiedDomain: requireVerifiedDomain, defaultDeadline: 12 * time.Hour,
+	}
+}
+
+func (s *Service) SetDefaultDeliveryDeadline(deadline time.Duration) {
+	if deadline > 0 {
+		s.defaultDeadline = deadline
+	}
 }
 
 // RepublishPending re-enqueues durable jobs that have no in-flight NATS
@@ -255,12 +265,16 @@ func (s *Service) Queue(ctx context.Context, campaignID, organizationID string) 
 	var listID, segmentID *string
 	var senderEmail string
 	var senderIdentityID *string
+	var deliveryDeadlineHours int
 	err = tx.QueryRow(ctx, `
-		SELECT status, list_id, segment_id, sender_email, sender_identity_id
+		SELECT status, list_id, segment_id, sender_email, sender_identity_id,
+		       delivery_deadline_hours
 		FROM campaigns
 		WHERE id = $1 AND organization_id = $2
 		FOR UPDATE
-	`, campaignID, organizationID).Scan(&status, &listID, &segmentID, &senderEmail, &senderIdentityID)
+	`, campaignID, organizationID).Scan(
+		&status, &listID, &segmentID, &senderEmail, &senderIdentityID, &deliveryDeadlineHours,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrNotFound
 	}
@@ -298,6 +312,12 @@ func (s *Service) Queue(ctx context.Context, campaignID, organizationID string) 
 	}
 	if !senderProfileComplete {
 		return 0, ErrSenderProfile
+	}
+	if deliveryDeadlineHours < 1 {
+		deliveryDeadlineHours = int((s.defaultDeadline + time.Hour - 1) / time.Hour)
+		if deliveryDeadlineHours < 1 {
+			deliveryDeadlineHours = 12
+		}
 	}
 	switch status {
 	case "processing", "sending", "paused", "scheduled":
@@ -460,9 +480,13 @@ func (s *Service) Queue(ctx context.Context, campaignID, organizationID string) 
 	if recipientCount == 0 {
 		if _, err := tx.Exec(ctx, `
 			UPDATE campaigns
-			SET status = 'completed', completed_at = now(), recipient_count = 0, updated_at = now()
+			SET status = 'completed', completed_at = now(), recipient_count = 0,
+			    started_at = COALESCE(started_at, now()),
+			    delivery_deadline_at = COALESCE(delivery_deadline_at,
+			        COALESCE(started_at, now()) + make_interval(hours => $3::integer)),
+			    updated_at = now()
 			WHERE id = $1 AND organization_id = $2
-		`, campaignID, organizationID); err != nil {
+		`, campaignID, organizationID, deliveryDeadlineHours); err != nil {
 			return 0, fmt.Errorf("complete empty campaign: %w", err)
 		}
 	} else {
@@ -471,9 +495,11 @@ func (s *Service) Queue(ctx context.Context, campaignID, organizationID string) 
 			SET status = 'sending',
 			    recipient_count = $3,
 			    started_at = COALESCE(started_at, now()),
+			    delivery_deadline_at = COALESCE(delivery_deadline_at,
+			        COALESCE(started_at, now()) + make_interval(hours => $4::integer)),
 			    updated_at = now()
 			WHERE id = $1 AND organization_id = $2
-		`, campaignID, organizationID, recipientCount); err != nil {
+		`, campaignID, organizationID, recipientCount, deliveryDeadlineHours); err != nil {
 			return 0, fmt.Errorf("update campaign status: %w", err)
 		}
 	}

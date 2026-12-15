@@ -43,6 +43,10 @@ type Provider interface {
 
 type Transport = Provider
 
+type CampaignQueueCanceller interface {
+	CancelCampaign(ctx context.Context, campaignID string) error
+}
+
 type PermanentError struct {
 	Err error
 }

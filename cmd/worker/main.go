@@ -113,6 +113,7 @@ func main() {
 	}
 	transport = delivery.NewCampaignRouter(transport, logger)
 	campaignService := campaigns.NewService(pool, bus, logger, cfg.MaxDeliveryAttempts, cfg.RequireVerifiedDomain)
+	campaignService.SetDefaultDeliveryDeadline(cfg.CampaignDeliveryDeadline)
 
 	// Mirror identity/workspace events into the legacy schema so foreign keys
 	// keep resolving while the monolith and the new services coexist.

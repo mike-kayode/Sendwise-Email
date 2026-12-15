@@ -266,6 +266,10 @@ end)
 -- Selector and key-file configuration follow:
 -- https://docs.kumomta.com/userguide/configuration/dkim/
 kumo.on('http_message_generated', function(msg)
+  local extra = msg:get_meta('extra')
+  if extra and extra.campaign_id then
+    msg:set_meta('campaign', tostring(extra.campaign_id))
+  end
   dkim_signer(msg)
 end)
 

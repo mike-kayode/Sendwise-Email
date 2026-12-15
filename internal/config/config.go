@@ -58,6 +58,8 @@ type Config struct {
 	MaxDeliveryAttempts                int
 	SchedulerInterval                  time.Duration
 	MaxMessageAge                      time.Duration
+	CampaignDeliveryDeadline           time.Duration
+	KumoRetryMaxAge                    time.Duration
 	NATSStalePublishTimeout            time.Duration
 	DeliveryJourneyReconcileInterval   time.Duration
 	DeliveryJourneyStuckAfter          time.Duration
@@ -191,6 +193,14 @@ func load(lookup func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	maxMessageAge, err := getenvDuration(lookup, "MAX_MESSAGE_AGE", 48*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	campaignDeliveryDeadline, err := getenvDuration(lookup, "CAMPAIGN_DELIVERY_DEADLINE", 12*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	kumoRetryMaxAge, err := getenvDuration(lookup, "KUMOMTA_RETRY_MAX_AGE", 72*time.Hour)
 	if err != nil {
 		return Config{}, err
 	}
@@ -379,6 +389,8 @@ func load(lookup func(string) string) (Config, error) {
 		MaxDeliveryAttempts:                maxDeliveryAttempts,
 		SchedulerInterval:                  schedulerInterval,
 		MaxMessageAge:                      maxMessageAge,
+		CampaignDeliveryDeadline:           campaignDeliveryDeadline,
+		KumoRetryMaxAge:                    kumoRetryMaxAge,
 		NATSStalePublishTimeout:            natsStalePublishTimeout,
 		DeliveryJourneyReconcileInterval:   deliveryJourneyReconcileInterval,
 		DeliveryJourneyStuckAfter:          deliveryJourneyStuckAfter,
@@ -554,6 +566,12 @@ func load(lookup func(string) string) (Config, error) {
 	}
 	if cfg.MaxMessageAge < 0 {
 		return cfg, fmt.Errorf("MAX_MESSAGE_AGE must not be negative")
+	}
+	if cfg.CampaignDeliveryDeadline <= 0 {
+		return cfg, fmt.Errorf("CAMPAIGN_DELIVERY_DEADLINE must be positive")
+	}
+	if cfg.KumoRetryMaxAge <= 0 {
+		return cfg, fmt.Errorf("KUMOMTA_RETRY_MAX_AGE must be positive")
 	}
 	if cfg.NATSStalePublishTimeout <= 0 {
 		return cfg, fmt.Errorf("NATS_STALE_PUBLISH_TIMEOUT must be positive")

@@ -69,11 +69,10 @@ func (s *Server) retryFailedCampaignRecipients(w http.ResponseWriter, r *http.Re
 			 AND ct.status = 'subscribed'::text
 			JOIN kumomta_submission_ledger ledger
 			  ON ledger.delivery_job_id = dj.id
-			 AND ledger.state = 'rejected'::text
+			 AND ledger.state IN ('rejected'::text, 'retryable'::text)
 			WHERE dj.campaign_id = $1::uuid
 			  AND dj.organization_id = $2::uuid
 			  AND dj.status = 'failed'::text
-			  AND dj.dead_lettered_at IS NULL
 			  AND c.status IN ('sending'::text, 'completed'::text, 'failed'::text)
 			  AND NOT EXISTS (
 			      SELECT 1
@@ -122,8 +121,16 @@ func (s *Server) retryFailedCampaignRecipients(w http.ResponseWriter, r *http.Re
 			SET state = 'retryable'::text, updated_at = now()
 			FROM requeued_jobs
 			WHERE ledger.delivery_job_id = requeued_jobs.id
-			  AND ledger.state = 'rejected'::text
+			  AND ledger.state IN ('rejected'::text, 'retryable'::text)
 			RETURNING ledger.delivery_job_id
+		),
+		replayed_dead_letters AS (
+			UPDATE dead_letter_queue dlq
+			SET replayed_at = now()
+			FROM requeued_jobs
+			WHERE dlq.delivery_job_id = requeued_jobs.id
+			  AND dlq.replayed_at IS NULL
+			RETURNING dlq.delivery_job_id
 		),
 		reset_recipients AS (
 			UPDATE campaign_recipients cr
@@ -152,7 +159,7 @@ func (s *Server) retryFailedCampaignRecipients(w http.ResponseWriter, r *http.Re
 			    journey_remote_host = ''::text,
 			    journey_smtp_code = NULL,
 			    journey_enhanced_code = ''::text,
-			    journey_reason = 'Manually queued after KumoMTA injection rejection'::text,
+			    journey_reason = 'Manually queued after KumoMTA retry failure'::text,
 			    journey_attempts = 0,
 			    updated_at = now()
 			FROM requeued_jobs
@@ -173,7 +180,7 @@ func (s *Server) retryFailedCampaignRecipients(w http.ResponseWriter, r *http.Re
 			       'sendwise'::text,
 			       retry.source_event_id,
 			       now(),
-			       'Manually queued after KumoMTA injection rejection'::text,
+			       'Manually queued after KumoMTA retry failure'::text,
 			       jsonb_build_object('action', 'retry_failed_recipients'::text),
 			       md5(retry.source_event_id)
 			FROM requeued_jobs
@@ -219,7 +226,7 @@ func (s *Server) retryFailedCampaignRecipients(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	s.logger.Info("requeued transport-rejected campaign recipients",
+	s.logger.Info("requeued failed KumoMTA campaign recipients",
 		"campaign_id", campaignID,
 		"organization_id", organizationID,
 		"jobs", requeued,

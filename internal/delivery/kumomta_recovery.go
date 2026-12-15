@@ -12,11 +12,17 @@ import (
 
 const stuckKumoSubmissionPredicate = `
 	FROM delivery_jobs dj
+	JOIN campaigns campaign
+	  ON campaign.id = dj.campaign_id
+	 AND campaign.organization_id = dj.organization_id
 	JOIN kumomta_submission_ledger ledger ON ledger.delivery_job_id = dj.id
 	JOIN contacts c ON c.id = dj.contact_id
 	WHERE dj.status = ANY($4::text[])
 	  AND ledger.state = 'in_flight'
 	  AND ledger.updated_at <= now() - $2::interval
+	  AND campaign.status IN ('sending', 'completed')
+	  AND (campaign.delivery_deadline_at IS NULL OR campaign.delivery_deadline_at > now())
+	  AND campaign.deadline_cancelled_at IS NULL
 	  AND ($1::uuid IS NULL OR dj.campaign_id = $1::uuid)
 	  AND (
 	      dj.status <> 'processing'
@@ -193,7 +199,8 @@ func requeueStuckKumoSubmissions(
 		return 0, nil
 	}
 
-	tag, err := tx.Exec(ctx, `
+	var requeued int
+	err = tx.QueryRow(ctx, `
 		WITH selected AS (
 			SELECT dj.id,
 			       row_number() OVER (ORDER BY ledger.updated_at, dj.id) - 1 AS ordinal,
@@ -217,7 +224,7 @@ func requeueStuckKumoSubmissions(
 			WHERE ledger.delivery_job_id = selected.id
 			  AND ledger.state = 'in_flight'
 			RETURNING ledger.delivery_job_id, ledger.recovery_due_at
-		)
+		), requeued_jobs AS (
 		UPDATE delivery_jobs dj
 		SET status = 'queued',
 		    next_attempt_at = reset_ledger.recovery_due_at,
@@ -230,14 +237,25 @@ func requeueStuckKumoSubmissions(
 		FROM selected
 		JOIN reset_ledger ON reset_ledger.delivery_job_id = selected.id
 		WHERE dj.id = selected.id
-	`, campaignArg, intervalString(timeout), limit, statuses, jobIDs, perDay)
+		RETURNING dj.id, dj.campaign_id, dj.organization_id
+		), reopened_campaigns AS (
+			UPDATE campaigns campaign
+			SET status = 'sending', completed_at = NULL, updated_at = now()
+			FROM (SELECT DISTINCT campaign_id, organization_id FROM requeued_jobs) jobs
+			WHERE campaign.id = jobs.campaign_id
+			  AND campaign.organization_id = jobs.organization_id
+			  AND campaign.status = 'completed'
+			RETURNING campaign.id
+		)
+		SELECT count(*)::int FROM requeued_jobs
+	`, campaignArg, intervalString(timeout), limit, statuses, jobIDs, perDay).Scan(&requeued)
 	if err != nil {
 		return 0, fmt.Errorf("reset stuck KumoMTA submissions: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit KumoMTA requeue: %w", err)
 	}
-	return int(tag.RowsAffected()), nil
+	return requeued, nil
 }
 
 func validateKumoRecovery(timeout time.Duration, limit, perDay int) error {
