@@ -48,14 +48,28 @@ expose a documented global connection-creation rate limiter. Do not treat the pe
 proof of a global three-per-minute ceiling; a strict aggregate cap would need a separate host-level
 enforcement design.
 
-The egress probe makes at most one TCP connection per check, runs every 15 minutes by default, and
-rotates its target among the configured MX hosts. KumoMTA checks IPv4 because that is its primary
-path; Stalwart alternates the probe family so its existing aggregate gate can still confirm both
-families. The probe skips its TCP connection while a successful KumoMTA Delivery event occurred
-within the last interval. Two consecutive failures of a probed family mark it blocked; one success
-recovers it. The KumoMTA gate uses the IPv4 status. Stalwart uses the aggregate status and pauses
-only when both family checks are blocked. Readings older than three intervals are unknown and
-fail-open; the dashboard exposes the family statuses and check times.
+The egress probe checks Gmail, Yahoo, Outlook, and a generic SMTP target independently every 15
+minutes. Each target has its own persisted status and two consecutive failures are required before
+it becomes blocked; one successful check recovers it. KumoMTA campaign jobs are deferred only when
+the probe for that recipient's provider is blocked. A Yahoo or Outlook failure therefore does not
+stop Gmail queueing or delivery. Unknown or stale readings fail open after three intervals.
+Stalwart continues to use its existing IPv4/IPv6 family gate.
+
+KumoMTA also writes Delivery, Bounce, TransientFailure, and Delayed records to compressed local
+segments in the dedicated `kumomta-logs` volume. Segments rotate at 256 MiB or six hours, and the
+`kumomta-log-pruner` removes files older than three days. These diagnostic records stay out of the
+webhook hook: the hook continues to exclude TransientFailure and Delayed. For example, inspect the
+mounted volume on the host with `docker volume inspect --format '{{.Mountpoint}}' email-platform_kumomta-logs`,
+then inspect individual compressed segments with `zstdcat` and filter for the record type or
+response reason. Restrict host access to this volume because records contain delivery metadata; do
+not scan the KumoMTA message spool for logs.
+
+Operators can read queue and connection metrics in Prometheus at `http://127.0.0.1:9090` when the
+`observability` profile is enabled. That port is bound to host loopback only; KumoMTA's metrics
+endpoint is scraped using the existing mounted secret and is not published publicly. Useful
+Prometheus queries include `connection_count_by_provider`,
+`queued_count_by_provider`, `ready_count`, and `scheduled_count`. If operating remotely, use an SSH
+tunnel to the host's loopback address rather than exposing either metrics endpoint.
 
 ## Secrets and DKIM
 
@@ -75,6 +89,10 @@ scripts/kumomta-import-dkim-key.sh sender.example mail /secure/path/sender.examp
 Use the selector shown for that domain. The script installs the key as mode `0600` under `secrets/kumomta/dkim/<domain>/<selector>.key` and adds a selector-only entry to `secrets/kumomta/dkim_data.toml`; it never prints key material. Do not commit either the PEM or generated config/directory. Only workspace owners/admins can download the stored private key; the API response is marked `Cache-Control: no-store`.
 
 The webhook posts durable KumoMTA log records to the API's loopback-published port 18080 with the existing timestamped HMAC format. Prometheus scrapes KumoMTA's `/metrics` endpoint using the injection token through a mounted Docker secret; the endpoint returns the documented [Prometheus text exposition format](https://docs.kumomta.com/reference/http/kumod/metrics_get/).
+The API validates each signed batch and stores it in `kumomta_webhook_batches` before returning
+`204`; a background processor records journey events transactionally and retries failures from
+the durable queue. This keeps KumoMTA's webhook request path independent of event correlation and
+journey-write latency.
 
 ## Compose
 

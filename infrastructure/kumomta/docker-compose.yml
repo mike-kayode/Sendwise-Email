@@ -25,15 +25,27 @@ services:
       - ./infrastructure/kumomta/shaping.toml:/opt/kumomta/etc/policy/shaping.toml:ro
       - ${KUMOMTA_DKIM_CONFIG_FILE:?Run scripts/kumomta-import-dkim-key.sh for each verified domain}:/opt/kumomta/etc/policy/dkim_data.toml:ro
       - ${KUMOMTA_DKIM_DIR:-./secrets/kumomta/dkim}:/opt/kumomta/etc/dkim:ro
+      - kumomta-logs:/var/log/kumomta
       - kumomta-data:/var/lib/kumomta
+    restart: unless-stopped
+
+  kumomta-log-pruner:
+    image: busybox:1.37.0
+    command:
+      - sh
+      - -c
+      - while true; do find /var/log/kumomta -type f -mmin +4320 -delete; sleep 3600; done
+    volumes:
+      - kumomta-logs:/var/log/kumomta
     restart: unless-stopped
 
   kumomta-data-init:
     image: busybox:1.37.0
     user: "0:0"
-    command: ["sh", "-c", "mkdir -p /var/lib/kumomta && chown -R 999:999 /var/lib/kumomta"]
+    command: ["sh", "-c", "mkdir -p /var/lib/kumomta /var/log/kumomta && chown -R 999:999 /var/lib/kumomta /var/log/kumomta"]
     volumes:
       - kumomta-data:/var/lib/kumomta
+      - kumomta-logs:/var/log/kumomta
     restart: "no"
 
   prometheus:
@@ -78,3 +90,4 @@ secrets:
 
 volumes:
   kumomta-data:
+  kumomta-logs:

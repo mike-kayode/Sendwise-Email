@@ -72,6 +72,40 @@ func TestEgressGateUsesConfiguredDeliveryFamily(t *testing.T) {
 	}
 }
 
+func TestKumoEgressTargetClassificationIsProviderScoped(t *testing.T) {
+	tests := map[string]string{
+		"person@gmail.com":      "gmail",
+		"person@googlemail.com": "gmail",
+		"person@yahoo.com":      "yahoo",
+		"person@yahoo.com.au":   "yahoo",
+		"person@sub.ymail.com":  "yahoo",
+		"person@aol.com":        "yahoo",
+		"person@outlook.com":    "outlook",
+		"person@outlook.de":     "outlook",
+		"person@hotmail.co.uk":  "outlook",
+		"person@live.com":       "outlook",
+		"person@company.test":   "generic",
+	}
+	for email, want := range tests {
+		if got := egressTargetForEmail(email); got != want {
+			t.Errorf("egressTargetForEmail(%q) = %q, want %q", email, got, want)
+		}
+	}
+}
+
+func TestKumoBlockedProviderDoesNotBlockOtherProvider(t *testing.T) {
+	now := time.Now()
+	interval := 15 * time.Minute
+	yahooBlocked := egressTargetIsFreshAndBlocked("blocked", now, now, interval)
+	gmailBlocked := egressTargetIsFreshAndBlocked("ok", now, now, interval)
+	if !yahooBlocked || gmailBlocked {
+		t.Fatalf("provider health: Yahoo blocked=%v Gmail blocked=%v; want true and false", yahooBlocked, gmailBlocked)
+	}
+	if egressTargetIsFreshAndBlocked("blocked", now.Add(-46*time.Minute), now, interval) {
+		t.Fatal("stale provider block should fail open")
+	}
+}
+
 func TestKumoCampaignRequiresDKIMBeforeInjection(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "dkim_data.toml")
 	configText := "[domain.\"news.example.test\"]\nselector = \"mail\"\nheaders = [\"From\", \"To\"]\n"

@@ -108,7 +108,7 @@ KUMOMTA_ENABLED=0
 if [ "${CAMPAIGN_TRANSPORT:-stalwart}" = "kumomta" ]; then
 KUMOMTA_ENABLED=1
 COMPOSE+=(-f "$ROOT/infrastructure/kumomta/docker-compose.yml")
-ROLLBACK_SERVICES+=(kumomta)
+ROLLBACK_SERVICES+=(kumomta kumomta-log-pruner)
 fi
 
 APP_ENV_VALUE="${APP_ENV:-development}"

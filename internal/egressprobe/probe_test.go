@@ -44,6 +44,51 @@ func TestProbeOneFamilyMakesAtMostOneConnectionAttempt(t *testing.T) {
 	}
 }
 
+func TestKumoProbeTargetsCoverEachProviderAndUseConfiguredHosts(t *testing.T) {
+	targets := kumoProbeTargets([]string{"g:25", "y:25", "o:25", "x:25"})
+	if len(targets) != 4 {
+		t.Fatalf("Kumo targets = %d, want four: %#v", len(targets), targets)
+	}
+	for i, want := range []ProbeTarget{
+		{Name: "gmail", Host: "g:25"},
+		{Name: "yahoo", Host: "y:25"},
+		{Name: "outlook", Host: "o:25"},
+		{Name: "generic", Host: "x:25"},
+	} {
+		if targets[i] != want {
+			t.Errorf("target[%d] = %#v, want %#v", i, targets[i], want)
+		}
+	}
+}
+
+func TestKumoProbeTargetsRetainGenericDefaultForLegacyThreeHostConfig(t *testing.T) {
+	targets := kumoProbeTargets([]string{"g:25", "y:25", "o:25"})
+	if got := targets[3]; got.Name != "generic" || got.Host != "mail.protonmail.ch:25" {
+		t.Fatalf("generic target = %#v, want default generic SMTP host", got)
+	}
+}
+
+func TestKumoProbeTargetsRecognizeExistingHostOrder(t *testing.T) {
+	targets := kumoProbeTargets([]string{
+		"gmail-smtp-in.l.google.com:25",
+		"outlook-com.olc.protection.outlook.com:25",
+		"mta5.am0.yahoodns.net:25",
+	})
+	if targets[1].Name != "yahoo" || targets[1].Host != "mta5.am0.yahoodns.net:25" {
+		t.Fatalf("legacy Yahoo target = %#v", targets[1])
+	}
+	if targets[2].Name != "outlook" || targets[2].Host != "outlook-com.olc.protection.outlook.com:25" {
+		t.Fatalf("legacy Outlook target = %#v", targets[2])
+	}
+}
+
+func TestKumoProbeTargetsPreserveLegacyOrderForCustomThreeHostConfig(t *testing.T) {
+	targets := kumoProbeTargets([]string{"mx-g:25", "mx-o:25", "mx-y:25"})
+	if targets[1].Host != "mx-y:25" || targets[2].Host != "mx-o:25" {
+		t.Fatalf("legacy custom target order: Yahoo=%q Outlook=%q", targets[1].Host, targets[2].Host)
+	}
+}
+
 func TestProbeFamilyForCycleUsesPrimaryAndAlternateFamilies(t *testing.T) {
 	interval := 15 * time.Minute
 	firstSlot := time.Unix(0, 0)
@@ -56,18 +101,6 @@ func TestProbeFamilyForCycleUsesPrimaryAndAlternateFamilies(t *testing.T) {
 	}
 	if got := probeFamilyForCycle("stalwart", nextSlot, interval); got != "ipv6" {
 		t.Fatalf("next Stalwart probe family = %q; want IPv6", got)
-	}
-}
-
-func TestRecentDeliveryProbeSkipOnlyAppliesToKumoMTA(t *testing.T) {
-	if !shouldSkipForRecentKumoDelivery("kumomta", true) {
-		t.Fatal("recent KumoMTA deliveries should suppress active probes")
-	}
-	if shouldSkipForRecentKumoDelivery("kumomta", false) {
-		t.Fatal("KumoMTA probes should not be suppressed without a recent delivery")
-	}
-	if shouldSkipForRecentKumoDelivery("stalwart", true) {
-		t.Fatal("Stalwart probes should not be suppressed by KumoMTA delivery events")
 	}
 }
 

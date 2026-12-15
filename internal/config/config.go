@@ -138,7 +138,7 @@ func loadEgressProbe(lookup func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("CAMPAIGN_TRANSPORT must be stalwart or kumomta")
 	}
 	hosts := splitCSV(getenv(lookup, "DELIVERY_EGRESS_CHECK_HOSTS",
-		"gmail-smtp-in.l.google.com:25,outlook-com.olc.protection.outlook.com:25,mta5.am0.yahoodns.net:25"))
+		"gmail-smtp-in.l.google.com:25,mta5.am0.yahoodns.net:25,outlook-com.olc.protection.outlook.com:25,mail.protonmail.ch:25"))
 
 	return Config{
 		Env:                         getenv(lookup, "APP_ENV", "development"),

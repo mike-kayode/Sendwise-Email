@@ -279,6 +279,20 @@ kumo.on('init', function()
     path = '/var/lib/kumomta/meta',
   }
 
+  kumo.configure_local_logs {
+    log_dir = '/var/log/kumomta',
+    max_file_size = 268435456,
+    max_segment_duration = '6h',
+    compression_level = 3,
+    per_record = {
+      Delivery = { enable = true },
+      Bounce = { enable = true },
+      TransientFailure = { enable = true },
+      Delayed = { enable = true },
+      Any = { enable = false },
+    },
+  }
+
   -- Listener fields follow:
   -- https://docs.kumomta.com/reference/kumo/start_http_listener/
   -- https://docs.kumomta.com/reference/kumo/start_http_listener/listen/

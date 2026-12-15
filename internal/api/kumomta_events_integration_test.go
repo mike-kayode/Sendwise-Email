@@ -102,6 +102,24 @@ func TestKumoWebhookRecordsIdempotentJourneyTimeline(t *testing.T) {
 		if response.Code != http.StatusNoContent {
 			t.Fatalf("webhook replay %d status = %d, body=%s", replay, response.Code, response.Body.String())
 		}
+		var pending int
+		if err := integrationPool.QueryRow(ctx, `
+			SELECT count(*) FROM kumomta_webhook_batches
+			WHERE payload = $1::jsonb
+		`, string(payload)).Scan(&pending); err != nil || pending != 1 {
+			t.Fatalf("persisted webhook batch count = %d, err=%v; want 1 before async processing", pending, err)
+		}
+		var applied int
+		if err := integrationPool.QueryRow(ctx, `
+			SELECT count(*) FROM delivery_journey_events
+			WHERE delivery_job_id = $1::uuid AND source = 'kumomta_webhook'
+		`, jobID).Scan(&applied); err != nil || applied != replay*len(records) {
+			t.Fatalf("webhook events applied before background processing = %d, err=%v; want %d",
+				applied, err, replay*len(records))
+		}
+		if processed, err := server.processOneKumoWebhookBatch(ctx); err != nil || !processed {
+			t.Fatalf("process persisted Kumo webhook batch = %v, err=%v", processed, err)
+		}
 	}
 
 	var status string

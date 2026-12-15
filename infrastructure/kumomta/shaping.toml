@@ -5,6 +5,7 @@ max_message_rate = "1/s"
 max_deliveries_per_connection = 100
 enable_tls = "Opportunistic"
 consecutive_connection_failures_before_delay = 5
+connect_timeout = "8s"
 
 [provider."google"]
 match = [{ MXSuffix = ".google.com" }, { MXSuffix = ".googlemail.com" }]
@@ -21,6 +22,7 @@ provider_connection_limit = 1
 max_message_rate = "1/s"
 max_deliveries_per_connection = 100
 consecutive_connection_failures_before_delay = 5
+max_connection_rate = "1/min"
 
 [provider."outlook"]
 match = [{ MXSuffix = ".protection.outlook.com" }]
@@ -29,3 +31,4 @@ provider_connection_limit = 2
 max_message_rate = "1/s"
 max_deliveries_per_connection = 100
 consecutive_connection_failures_before_delay = 5
+max_connection_rate = "1/min"

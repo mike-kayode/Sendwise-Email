@@ -89,7 +89,7 @@ services:
       CAMPAIGN_TRANSPORT: ${CAMPAIGN_TRANSPORT:-stalwart}
       DELIVERY_EGRESS_CHECK_INTERVAL: ${DELIVERY_EGRESS_CHECK_INTERVAL:-15m}
       DELIVERY_EGRESS_CHECK_TIMEOUT: ${DELIVERY_EGRESS_CHECK_TIMEOUT:-5s}
-      DELIVERY_EGRESS_CHECK_HOSTS: ${DELIVERY_EGRESS_CHECK_HOSTS:-gmail-smtp-in.l.google.com:25,outlook-com.olc.protection.outlook.com:25,mta5.am0.yahoodns.net:25}
+      DELIVERY_EGRESS_CHECK_HOSTS: ${DELIVERY_EGRESS_CHECK_HOSTS:-gmail-smtp-in.l.google.com:25,mta5.am0.yahoodns.net:25,outlook-com.olc.protection.outlook.com:25,mail.protonmail.ch:25}
       KUMOMTA_EGRESS_IPV4_SOURCE: ${KUMOMTA_EGRESS_IPV4_SOURCE:-}
       KUMOMTA_EGRESS_IPV6_SOURCE: ${KUMOMTA_EGRESS_IPV6_SOURCE:-}
     restart: unless-stopped
@@ -192,7 +192,7 @@ services:
       DELIVERY_EGRESS_GATE_ENABLED: ${DELIVERY_EGRESS_GATE_ENABLED:-true}
       DELIVERY_EGRESS_CHECK_INTERVAL: ${DELIVERY_EGRESS_CHECK_INTERVAL:-15m}
       DELIVERY_EGRESS_CHECK_TIMEOUT: ${DELIVERY_EGRESS_CHECK_TIMEOUT:-5s}
-      DELIVERY_EGRESS_CHECK_HOSTS: ${DELIVERY_EGRESS_CHECK_HOSTS:-gmail-smtp-in.l.google.com:25,outlook-com.olc.protection.outlook.com:25,mta5.am0.yahoodns.net:25}
+      DELIVERY_EGRESS_CHECK_HOSTS: ${DELIVERY_EGRESS_CHECK_HOSTS:-gmail-smtp-in.l.google.com:25,mta5.am0.yahoodns.net:25,outlook-com.olc.protection.outlook.com:25,mail.protonmail.ch:25}
       MAX_DAILY_EMAILS: ${MAX_DAILY_EMAILS:-10000}
       WARMUP_START_PER_DAY: ${WARMUP_START_PER_DAY:-50}
       WARMUP_GROWTH_FACTOR: ${WARMUP_GROWTH_FACTOR:-1.5}
@@ -303,7 +303,7 @@ services:
       DELIVERY_EGRESS_GATE_ENABLED: ${DELIVERY_EGRESS_GATE_ENABLED:-true}
       DELIVERY_EGRESS_CHECK_INTERVAL: ${DELIVERY_EGRESS_CHECK_INTERVAL:-15m}
       DELIVERY_EGRESS_CHECK_TIMEOUT: ${DELIVERY_EGRESS_CHECK_TIMEOUT:-5s}
-      DELIVERY_EGRESS_CHECK_HOSTS: ${DELIVERY_EGRESS_CHECK_HOSTS:-gmail-smtp-in.l.google.com:25,outlook-com.olc.protection.outlook.com:25,mta5.am0.yahoodns.net:25}
+      DELIVERY_EGRESS_CHECK_HOSTS: ${DELIVERY_EGRESS_CHECK_HOSTS:-gmail-smtp-in.l.google.com:25,mta5.am0.yahoodns.net:25,outlook-com.olc.protection.outlook.com:25,mail.protonmail.ch:25}
       MAX_DAILY_EMAILS: ${MAX_DAILY_EMAILS:-10000}
       WARMUP_START_PER_DAY: ${WARMUP_START_PER_DAY:-50}
       WARMUP_GROWTH_FACTOR: ${WARMUP_GROWTH_FACTOR:-1.5}

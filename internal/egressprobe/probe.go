@@ -3,6 +3,7 @@ package egressprobe
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -20,6 +21,11 @@ type HostCheck struct {
 	OK        bool   `json:"ok"`
 	Detail    string `json:"detail,omitempty"`
 	LatencyMS int64  `json:"latency_ms,omitempty"`
+}
+
+type ProbeTarget struct {
+	Name string
+	Host string
 }
 
 type familyState struct {
@@ -49,8 +55,17 @@ func (c *Checker) SetDialFn(fn func(network, address string, timeout time.Durati
 	}
 }
 
-// RunCheck makes at most one outbound connection attempt per cycle.
+// RunCheck probes every KumoMTA target, or one Stalwart address-family target.
 func (c *Checker) RunCheck(ctx context.Context) bool {
+	now := time.Now().UTC()
+	timeout := c.cfg.DeliveryEgressCheckTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	if c.cfg.CampaignTransport == "kumomta" {
+		return c.runKumoTargetChecks(ctx, now, timeout)
+	}
+
 	hosts := c.cfg.DeliveryEgressCheckHosts
 	if len(hosts) == 0 {
 		hosts = []string{
@@ -59,12 +74,6 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 			"mta5.am0.yahoodns.net:25",
 		}
 	}
-	timeout := c.cfg.DeliveryEgressCheckTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-
-	now := time.Now().UTC()
 	lastCheckedAt, ipv4, ipv6, err := c.loadPreviousStates(ctx)
 	if err != nil {
 		c.logger.Warn("read previous delivery egress family health", "error", err)
@@ -75,16 +84,7 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 	if interval <= 0 {
 		interval = 15 * time.Minute
 	}
-	recentKumoDelivery := false
-	if c.cfg.CampaignTransport == "kumomta" {
-		recent, err := c.hasRecentKumoDelivery(ctx, now.Add(-interval))
-		if err != nil {
-			c.logger.Warn("check for recent KumoMTA delivery before egress probe", "error", err)
-		} else {
-			recentKumoDelivery = shouldSkipForRecentKumoDelivery(c.cfg.CampaignTransport, recent)
-		}
-	}
-	if !recentKumoDelivery && !probeIntervalElapsed(lastCheckedAt, now, interval) {
+	if !probeIntervalElapsed(lastCheckedAt, now, interval) {
 		c.logger.Info("skipping outbound SMTP probe because the persisted connection interval has not elapsed")
 		return false
 	}
@@ -92,39 +92,20 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 	family := "ipv4"
 	host := ""
 	label := "IPv4"
-	var checks []HostCheck
-	var reachable bool
-	if recentKumoDelivery {
-		host = "recent-kumomta-ipv4-delivery"
-		checks = []HostCheck{{
-			Family: "ipv4",
-			Host:   host,
-			OK:     true,
-			Detail: "TCP probe skipped; a recent KumoMTA delivery confirmed IPv4 egress.",
-		}}
-		reachable = true
-	} else {
-		family = probeFamilyForCycle(c.cfg.CampaignTransport, now, interval)
-		host = probeHostForCycle(hosts, now, interval)
-		network := "tcp4"
-		if family == "ipv6" {
-			network = "tcp6"
-			label = "IPv6"
-		}
-		checks, reachable = c.probeOneFamily(family, network, []string{host}, timeout)
+	family = probeFamilyForCycle(c.cfg.CampaignTransport, now, interval)
+	host = probeHostForCycle(hosts, now, interval)
+	network := "tcp4"
+	if family == "ipv6" {
+		network = "tcp6"
+		label = "IPv6"
 	}
+	checks, reachable := c.probeOneFamily(family, network, []string{host}, timeout)
 	if family == "ipv4" {
 		ipv4 = nextFamilyState(ipv4, checks, reachable, now, label)
-		if recentKumoDelivery {
-			ipv4.Detail = "IPv4 egress confirmed by a recent KumoMTA Delivery; TCP probe skipped."
-		}
 	} else {
 		ipv6 = nextFamilyState(ipv6, checks, reachable, now, label)
 	}
 	status := overallStatus(ipv4.Status, ipv6.Status)
-	if c.cfg.CampaignTransport == "kumomta" {
-		status = ipv4.Status
-	}
 	detail := fmt.Sprintf("IPv4 %s; IPv6 %s", ipv4.Status, ipv6.Status)
 	checksJSON, err := json.Marshal(checks)
 	if err != nil {
@@ -142,7 +123,7 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 		ipv6ChecksJSON = []byte("[]")
 	}
 	failures := ipv4.ConsecutiveFailures
-	if c.cfg.CampaignTransport != "kumomta" && status == "blocked" {
+	if status == "blocked" {
 		failures = min(ipv4.ConsecutiveFailures, ipv6.ConsecutiveFailures)
 	}
 
@@ -215,25 +196,204 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 	return status == "blocked"
 }
 
-func (c *Checker) hasRecentKumoDelivery(ctx context.Context, since time.Time) (bool, error) {
-	var recent bool
-	// Kumo's Log Record documents egress_source; only delivery on the primary
-	// IPv4 source suppresses its probe. https://docs.kumomta.com/reference/log_record/
-	err := c.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM delivery_journey_events
-			WHERE source = 'kumomta_webhook'::text
-			  AND event_type = 'accepted_by_recipient_server'::text
-			  AND event_metadata->>'egress_source' = 'kumomta_ipv4'::text
-			  AND event_timestamp >= $1::timestamptz
+func (c *Checker) runKumoTargetChecks(ctx context.Context, now time.Time, timeout time.Duration) bool {
+	targets := kumoProbeTargets(c.cfg.DeliveryEgressCheckHosts)
+	blockedCount := 0
+	states := make(map[string]familyState, len(targets))
+	for _, target := range targets {
+		previous, err := c.loadTargetState(ctx, target.Name)
+		if err != nil {
+			c.logger.Warn("read previous KumoMTA egress target health",
+				"target", target.Name, "error", err)
+			previous = familyState{Status: "unknown"}
+		}
+		checks, reachable := c.probeFamily("ipv4", "tcp4", []string{target.Host}, timeout)
+		next := nextFamilyState(previous, checks, reachable, now, target.Name)
+		checksJSON, err := json.Marshal(checks)
+		if err != nil {
+			c.logger.Warn("marshal KumoMTA egress target checks",
+				"target", target.Name, "error", err)
+			continue
+		}
+		if err := c.storeTargetState(ctx, target.Name, next, string(checksJSON)); err != nil {
+			c.logger.Warn("persist KumoMTA egress target health",
+				"target", target.Name, "error", err)
+			continue
+		}
+		states[target.Name] = next
+		if next.Status == "blocked" {
+			blockedCount++
+		}
+		c.logger.Info("KumoMTA delivery egress target checked",
+			"target", target.Name,
+			"status", next.Status,
+			"probe_host", target.Host,
+			"probe_failed", !reachable,
+			"consecutive_failures", next.ConsecutiveFailures,
+			"detail", next.Detail,
 		)
-	`, since).Scan(&recent)
-	return recent, err
+	}
+	if err := c.storeKumoAggregateState(ctx, now, states); err != nil {
+		c.logger.Warn("persist KumoMTA aggregate egress health", "error", err)
+	}
+	return blockedCount == len(targets)
 }
 
-func shouldSkipForRecentKumoDelivery(transport string, recentDelivery bool) bool {
-	return transport == "kumomta" && recentDelivery
+func (c *Checker) storeKumoAggregateState(ctx context.Context, now time.Time, states map[string]familyState) error {
+	status := "unknown"
+	allBlocked, allOK := len(states) == 4, len(states) == 4
+	failures := 0
+	for _, target := range []string{"gmail", "yahoo", "outlook", "generic"} {
+		state, ok := states[target]
+		if !ok {
+			allBlocked, allOK = false, false
+			continue
+		}
+		allBlocked = allBlocked && state.Status == "blocked"
+		allOK = allOK && state.Status == "ok"
+		failures += state.ConsecutiveFailures
+	}
+	if allBlocked {
+		status = "blocked"
+	} else if allOK {
+		status = "ok"
+	}
+	detail, err := json.Marshal(states)
+	if err != nil {
+		return fmt.Errorf("encode KumoMTA target summary: %w", err)
+	}
+	_, err = c.pool.Exec(ctx, `
+		INSERT INTO delivery_egress_health (
+			id, status, checked_at, last_ok_at, last_blocked_at, detail, checks,
+			updated_at, consecutive_failures, unconfirmed_failure,
+			ipv4_status, ipv4_checked_at, ipv4_last_ok_at, ipv4_last_blocked_at,
+			ipv4_detail, ipv4_checks, ipv4_consecutive_failures
+		)
+		VALUES (
+			1::smallint, $1::text, $2::timestamptz,
+			CASE WHEN $1::text = 'ok' THEN $2::timestamptz ELSE NULL END,
+			CASE WHEN $1::text = 'blocked' THEN $2::timestamptz ELSE NULL END,
+			$3::text, $4::jsonb, $2::timestamptz, $5::integer, false,
+			$1::text, $2::timestamptz,
+			CASE WHEN $1::text = 'ok' THEN $2::timestamptz ELSE NULL END,
+			CASE WHEN $1::text = 'blocked' THEN $2::timestamptz ELSE NULL END,
+			$3::text, $4::jsonb, $5::integer
+		)
+		ON CONFLICT (id) DO UPDATE SET
+			status = EXCLUDED.status,
+			checked_at = EXCLUDED.checked_at,
+			last_ok_at = COALESCE(EXCLUDED.last_ok_at, delivery_egress_health.last_ok_at),
+			last_blocked_at = COALESCE(EXCLUDED.last_blocked_at, delivery_egress_health.last_blocked_at),
+			detail = EXCLUDED.detail,
+			checks = EXCLUDED.checks,
+			updated_at = EXCLUDED.updated_at,
+			consecutive_failures = EXCLUDED.consecutive_failures,
+			unconfirmed_failure = false,
+			ipv4_status = EXCLUDED.ipv4_status,
+			ipv4_checked_at = EXCLUDED.ipv4_checked_at,
+			ipv4_last_ok_at = COALESCE(EXCLUDED.ipv4_last_ok_at, delivery_egress_health.ipv4_last_ok_at),
+			ipv4_last_blocked_at = COALESCE(EXCLUDED.ipv4_last_blocked_at, delivery_egress_health.ipv4_last_blocked_at),
+			ipv4_detail = EXCLUDED.ipv4_detail,
+			ipv4_checks = EXCLUDED.ipv4_checks,
+			ipv4_consecutive_failures = EXCLUDED.ipv4_consecutive_failures
+	`, status, now, string(detail), string(detail), failures)
+	return err
+}
+
+func kumoProbeTargets(hosts []string) []ProbeTarget {
+	defaults := []ProbeTarget{
+		{Name: "gmail", Host: "gmail-smtp-in.l.google.com:25"},
+		{Name: "yahoo", Host: "mta5.am0.yahoodns.net:25"},
+		{Name: "outlook", Host: "outlook-com.olc.protection.outlook.com:25"},
+		{Name: "generic", Host: "mail.protonmail.ch:25"},
+	}
+	indexes := make(map[string]int, len(defaults))
+	for i, target := range defaults {
+		indexes[target.Name] = i
+	}
+	fallbackOrder := []string{"gmail", "yahoo", "outlook", "generic"}
+	if len(hosts) == 3 {
+		fallbackOrder = []string{"gmail", "outlook", "yahoo"}
+	}
+	assigned := make(map[string]bool, len(defaults))
+	for i, host := range hosts {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			continue
+		}
+		target := probeTargetForHost(host)
+		if target == "" && i < len(fallbackOrder) && !assigned[fallbackOrder[i]] {
+			target = fallbackOrder[i]
+		}
+		if index, ok := indexes[target]; ok {
+			defaults[index].Host = host
+			assigned[target] = true
+		}
+	}
+	return defaults
+}
+
+func probeTargetForHost(host string) string {
+	host = strings.ToLower(host)
+	switch {
+	case strings.Contains(host, "gmail") || strings.Contains(host, "googlemail") || strings.Contains(host, "google.com"):
+		return "gmail"
+	case strings.Contains(host, "yahoo") || strings.Contains(host, "ymail") || strings.Contains(host, "rocketmail"):
+		return "yahoo"
+	case strings.Contains(host, "outlook") || strings.Contains(host, "hotmail") ||
+		strings.Contains(host, "live.com") || strings.Contains(host, "protection.outlook"):
+		return "outlook"
+	case strings.Contains(host, "protonmail"):
+		return "generic"
+	default:
+		return ""
+	}
+}
+
+func (c *Checker) loadTargetState(ctx context.Context, target string) (familyState, error) {
+	var state familyState
+	var checks []byte
+	err := c.pool.QueryRow(ctx, `
+		SELECT status, checked_at, last_ok_at, last_blocked_at, detail,
+		       checks, consecutive_failures
+		FROM delivery_egress_targets
+		WHERE target = $1::text
+	`, target).Scan(
+		&state.Status, &state.CheckedAt, &state.LastOKAt, &state.LastBlockedAt,
+		&state.Detail, &checks, &state.ConsecutiveFailures,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return familyState{Status: "unknown"}, nil
+	}
+	if err != nil {
+		return familyState{}, err
+	}
+	if err := json.Unmarshal(checks, &state.Checks); err != nil {
+		return familyState{}, fmt.Errorf("decode prior target checks: %w", err)
+	}
+	return state, nil
+}
+
+func (c *Checker) storeTargetState(ctx context.Context, target string, state familyState, checks string) error {
+	_, err := c.pool.Exec(ctx, `
+		INSERT INTO delivery_egress_targets (
+			target, status, checked_at, last_ok_at, last_blocked_at, detail,
+			checks, consecutive_failures, updated_at
+		)
+		VALUES ($1::text, $2::text, $3::timestamptz, $4::timestamptz,
+		        $5::timestamptz, $6::text, $7::jsonb, $8::integer, $3::timestamptz)
+		ON CONFLICT (target) DO UPDATE SET
+			status = EXCLUDED.status,
+			checked_at = EXCLUDED.checked_at,
+			last_ok_at = COALESCE(EXCLUDED.last_ok_at, delivery_egress_targets.last_ok_at),
+			last_blocked_at = COALESCE(EXCLUDED.last_blocked_at, delivery_egress_targets.last_blocked_at),
+			detail = EXCLUDED.detail,
+			checks = EXCLUDED.checks,
+			consecutive_failures = EXCLUDED.consecutive_failures,
+			updated_at = EXCLUDED.updated_at
+	`, target, state.Status, state.CheckedAt, nullableTime(state.LastOKAt),
+		nullableTime(state.LastBlockedAt), state.Detail, checks, state.ConsecutiveFailures)
+	return err
 }
 
 func probeIntervalElapsed(lastCheckedAt *time.Time, now time.Time, interval time.Duration) bool {

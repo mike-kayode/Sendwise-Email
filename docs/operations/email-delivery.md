@@ -170,14 +170,12 @@ current documented Kumo policy API does not provide a global connection-creation
 Do not treat this per-site rate as proof of a global three-per-minute ceiling; a strict aggregate
 cap would need a separate host-level enforcement design.
 
-The egress probe makes at most one TCP connection per check, runs every 15 minutes by default, and
-rotates its target among the configured MX hosts. KumoMTA checks IPv4 because that is its primary
-path; Stalwart alternates the probe family so its existing aggregate gate can confirm both
-families. The probe skips its TCP connection while a successful Delivery event from the
-`kumomta_ipv4` source was recorded within the last interval. Two consecutive failures of a probed
-family mark it blocked; one success recovers it. The KumoMTA gate uses the IPv4 status. Stalwart
-uses the aggregate status and pauses only when both family checks are blocked. Readings older than
-three intervals are unknown and fail-open.
+KumoMTA's shaping policy caps connection establishment at one per minute for Yahoo and Outlook
+and times out SMTP connects after eight seconds, preventing hung provider connects from monopolizing
+the shared connection slots. Its egress probe checks Gmail, Yahoo, Outlook, and a generic SMTP host
+independently every 15 minutes. Two consecutive failures block only the matching recipient provider;
+one success recovers it. Stalwart continues to alternate IPv4/IPv6 family probes and uses its
+existing aggregate gate. Readings older than three intervals are unknown and fail-open.
 
 The probe writes directly to the application's PostgreSQL database and is deployed on this same
 host. The separate-send-node procedure below is not currently supported by the egress gate: a probe
@@ -615,24 +613,23 @@ The `egress-probe` service checks outbound TCP port 25 connectivity every
 `DELIVERY_EGRESS_CHECK_INTERVAL` (default `15m`, timeout
 `DELIVERY_EGRESS_CHECK_TIMEOUT`, default `5s`) to the hosts in
 `DELIVERY_EGRESS_CHECK_HOSTS` (comma-separated `host:port`, default
-`gmail-smtp-in.l.google.com:25,outlook-com.olc.protection.outlook.com:25,mta5.am0.yahoodns.net:25`).
+`gmail-smtp-in.l.google.com:25,mta5.am0.yahoodns.net:25,outlook-com.olc.protection.outlook.com:25,mail.protonmail.ch:25`).
 In default Compose mode the probe shares Stalwart's network namespace. With
 `docker-compose.host-network.yml`, both Stalwart and the probe use host
 networking, so the probe measures the same outbound route without Docker bridge
 NAT. The worker never probes or pauses sending based on its own container
-network; it only reads `delivery_egress_health` for metrics and the optional
+network; it reads `delivery_egress_health` and, for KumoMTA, the
+`delivery_egress_targets` table for metrics and the optional provider-specific
 sending gate.
 
-Hysteresis prevents flapping: a family becomes `blocked` only after 2 consecutive failed checks
-of its selected MX target and recovers after 1 successful check. The probe rotates through the
-configured targets but opens only one connection per cycle. When `CAMPAIGN_TRANSPORT=kumomta`,
-the probe skips the TCP connection if a successful Delivery event from `kumomta_ipv4` occurred
-within the preceding interval; that delivery refreshes the IPv4 health reading without opening a
-new connection. In bridge mode the probe's
-confirmation state is persisted in `delivery_egress_health`
-(`consecutive_failures`, `unconfirmed_failure`). The probe stays running after
-failures and checks again at the configured interval (normally 15 minutes); it
-does not restart-loop while outbound SMTP is blocked.
+Hysteresis prevents flapping: a target becomes `blocked` only after 2 consecutive failed checks
+and recovers after 1 successful check. For `CAMPAIGN_TRANSPORT=kumomta`, the probe checks all four
+configured targets (Gmail, Yahoo, Outlook, generic) each cycle and stores their states in
+`delivery_egress_targets`. KumoMTA worker jobs are deferred only when their recipient's provider
+target is currently blocked. Gmail keeps flowing if Yahoo or Outlook is blocked; campaign queueing
+is not globally paused by one provider's failure. Stalwart retains the existing aggregate IPv4/IPv6
+gate. The probe stays running after failures and checks again at the configured interval (normally
+15 minutes); it does not restart-loop while outbound SMTP is blocked.
 `scripts/sync-stalwart-certs.sh` restarts `egress-probe` after restarting
 Stalwart.
 `scripts/deploy.sh` builds and starts `egress-probe` (after Stalwart is up),
@@ -647,14 +644,15 @@ Staleness is fail-open: if the last reading is older than
 treat the state as `unknown` with a visible "probe not reporting" state. Stale
 readings never pause sends.
 
-Results are stored in `delivery_egress_health`, exposed via
-`GET /api/v1/delivery/egress-health`, and included in analytics overview as
-`egress_health`.
+Results are stored in `delivery_egress_health` and, for KumoMTA, in
+`delivery_egress_targets`. They are exposed via `GET /api/v1/delivery/egress-health`
+and included in analytics overview as `egress_health`; KumoMTA responses include
+a `targets` map.
 
 `DELIVERY_EGRESS_GATE_ENABLED` (default `true`) is a master switch for the send
-pause. When enabled and status is `blocked`, the scheduler pauses new campaign
-queueing and the worker defers picked jobs with `deferred_by_sendwise`; the
-dashboard shows a visible BLOCKED banner with the last check time. Sends resume
+pause. When enabled and status is `blocked`, Stalwart pauses new queueing and
+defers picked jobs. For KumoMTA, only jobs belonging to a blocked recipient
+provider are deferred; queueing for other providers continues. Sends resume
 automatically when checks recover. When disabled, the dashboard and API still
 report egress status, but nothing is paused.
 

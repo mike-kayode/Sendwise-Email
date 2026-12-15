@@ -18,8 +18,18 @@ type egressHealthResponse struct {
 	Detail        string                          `json:"detail,omitempty"`
 	Checks        json.RawMessage                 `json:"checks,omitempty"`
 	Families      map[string]egressFamilyResponse `json:"families"`
+	Targets       map[string]egressTargetResponse `json:"targets,omitempty"`
 	GateEnabled   bool                            `json:"gate_enabled"`
 	SendingPaused bool                            `json:"sending_paused"`
+}
+
+type egressTargetResponse struct {
+	Status        string          `json:"status"`
+	CheckedAt     *time.Time      `json:"checked_at,omitempty"`
+	LastOKAt      *time.Time      `json:"last_ok_at,omitempty"`
+	LastBlockedAt *time.Time      `json:"last_blocked_at,omitempty"`
+	Detail        string          `json:"detail,omitempty"`
+	Checks        json.RawMessage `json:"checks,omitempty"`
 }
 
 type egressFamilyResponse struct {
@@ -109,14 +119,18 @@ func (s *Server) loadDeliveryEgressHealth(ctx context.Context) (*egressHealthRes
 	resp.Families = map[string]egressFamilyResponse{"ipv4": ipv4, "ipv6": ipv6}
 	resp.Status = aggregateEgressStatus(ipv4.Status, ipv6.Status)
 	if s.cfg.CampaignTransport == "kumomta" {
-		resp.Status = ipv4.Status
+		targets, err := s.loadDeliveryEgressTargets(ctx, staleAfter)
+		if err != nil {
+			return nil, err
+		}
+		resp.Targets = targets
+		resp.Status = aggregateTargetEgressStatus(targets)
+		resp.Detail = "KumoMTA gate applies independently to each recipient provider."
+		resp.SendingPaused = s.cfg.DeliveryEgressGateEnabled && resp.Status == "blocked"
+		return &resp, nil
 	}
 	if s.cfg.DeliveryEgressGateEnabled {
-		if s.cfg.CampaignTransport == "kumomta" {
-			resp.SendingPaused = ipv4.Status == "blocked"
-		} else {
-			resp.SendingPaused = resp.Status == "blocked"
-		}
+		resp.SendingPaused = resp.Status == "blocked"
 	}
 	if resp.CheckedAt == nil || time.Since(*resp.CheckedAt) > staleAfter {
 		resp.Detail = "Egress probe not reporting; last reading is stale. Sends are not paused by this gate."
@@ -124,6 +138,68 @@ func (s *Server) loadDeliveryEgressHealth(ctx context.Context) (*egressHealthRes
 		resp.Detail = "IPv4 " + ipv4.Status + "; IPv6 " + ipv6.Status
 	}
 	return &resp, nil
+}
+
+func (s *Server) loadDeliveryEgressTargets(ctx context.Context, staleAfter time.Duration) (map[string]egressTargetResponse, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT target, status, checked_at, last_ok_at, last_blocked_at,
+		       COALESCE(detail, ''), COALESCE(checks, '[]'::jsonb)
+		FROM delivery_egress_targets
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	targets := make(map[string]egressTargetResponse, 4)
+	for rows.Next() {
+		var target string
+		var item egressTargetResponse
+		var checks []byte
+		if err := rows.Scan(
+			&target, &item.Status, &item.CheckedAt, &item.LastOKAt, &item.LastBlockedAt,
+			&item.Detail, &checks,
+		); err != nil {
+			return nil, err
+		}
+		if len(checks) == 0 || string(checks) == "null" {
+			checks = []byte("[]")
+		}
+		item.Checks = json.RawMessage(checks)
+		if item.CheckedAt == nil || time.Since(*item.CheckedAt) > staleAfter {
+			item.Status = "unknown"
+			item.Detail = "Egress probe not reporting; last reading is stale."
+		}
+		targets[target] = item
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return targets, nil
+}
+
+func aggregateTargetEgressStatus(targets map[string]egressTargetResponse) string {
+	if len(targets) < 4 {
+		return "unknown"
+	}
+	blocked, ok := 0, 0
+	for _, target := range targets {
+		switch target.Status {
+		case "blocked":
+			blocked++
+		case "ok":
+			ok++
+		}
+	}
+	if blocked == 4 {
+		return "blocked"
+	}
+	if blocked > 0 {
+		return "degraded"
+	}
+	if ok == 4 {
+		return "ok"
+	}
+	return "unknown"
 }
 
 func aggregateEgressStatus(ipv4Status, ipv6Status string) string {

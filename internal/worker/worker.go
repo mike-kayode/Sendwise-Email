@@ -675,7 +675,7 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 		return 0, w.failJob(ctx, row, err)
 	}
 
-	if blocked, reason := w.deliveryEgressBlocked(ctx); blocked {
+	if blocked, reason := w.deliveryEgressBlockedForRecipient(ctx, row.Email); blocked {
 		w.recordJourneyEvent(ctx, row, "deferred_by_sendwise", "sendwise",
 			"Outbound SMTP egress blocked: "+reason, nil, nil, nil)
 		delay := w.cfg.DeliveryEgressCheckInterval
@@ -2034,9 +2034,11 @@ func (w *Worker) schedulerLoop(ctx context.Context) {
 			} else if resumed > 0 {
 				w.logger.Info("resumed due delivery jobs", "jobs", resumed)
 			}
-			if blocked, reason := w.deliveryEgressBlocked(ctx); blocked {
-				w.logger.Warn("skipping due campaign queueing because outbound SMTP egress is blocked", "reason", reason)
-				continue
+			if w.cfg.CampaignTransport != "kumomta" {
+				if blocked, reason := w.deliveryEgressBlocked(ctx); blocked {
+					w.logger.Warn("skipping due campaign queueing because outbound SMTP egress is blocked", "reason", reason)
+					continue
+				}
 			}
 			refs, err := w.campaigns.DueCampaigns(ctx, 25)
 			if err != nil {
@@ -2126,6 +2128,10 @@ func (w *Worker) RefreshDeliveryEgressHealthMetricsForTest(ctx context.Context) 
 }
 
 func (w *Worker) refreshDeliveryEgressHealthMetrics(ctx context.Context) {
+	if w.cfg.CampaignTransport == "kumomta" {
+		w.refreshKumoEgressTargetMetrics(ctx)
+		return
+	}
 	var status, ipv4Status, ipv6Status string
 	var checkedAt time.Time
 	var ipv4CheckedAt, ipv6CheckedAt *time.Time
@@ -2172,6 +2178,49 @@ func (w *Worker) refreshDeliveryEgressHealthMetrics(ctx context.Context) {
 	}
 }
 
+func (w *Worker) refreshKumoEgressTargetMetrics(ctx context.Context) {
+	interval := w.cfg.DeliveryEgressCheckInterval
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	now := time.Now()
+	for _, target := range []string{"gmail", "yahoo", "outlook", "generic"} {
+		observability.DeliveryEgressTargetBlocked.WithLabelValues(target).Set(0)
+		observability.DeliveryEgressTargetLastCheckTimestamp.WithLabelValues(target).Set(0)
+	}
+	rows, err := w.pool.Query(ctx, `
+		SELECT target, status, checked_at
+		FROM delivery_egress_targets
+		WHERE target IN ('gmail', 'yahoo', 'outlook', 'generic')
+	`)
+	if err != nil {
+		w.logger.Warn("read KumoMTA egress target health for metrics", "error", err)
+		return
+	}
+	defer rows.Close()
+	blockedTargets := 0
+	for rows.Next() {
+		var target, status string
+		var checkedAt time.Time
+		if err := rows.Scan(&target, &status, &checkedAt); err != nil {
+			w.logger.Warn("scan KumoMTA egress target health for metrics", "error", err)
+			return
+		}
+		fresh := now.Sub(checkedAt) <= 3*interval
+		blocked := fresh && status == "blocked"
+		if blocked {
+			blockedTargets++
+		}
+		observability.DeliveryEgressTargetBlocked.WithLabelValues(target).Set(boolGauge(blocked))
+		observability.DeliveryEgressTargetLastCheckTimestamp.WithLabelValues(target).Set(float64(checkedAt.Unix()))
+	}
+	if err := rows.Err(); err != nil {
+		w.logger.Warn("iterate KumoMTA egress target health for metrics", "error", err)
+		return
+	}
+	observability.DeliveryEgressBlocked.Set(boolGauge(blockedTargets == 4))
+}
+
 func (w *Worker) DeliveryEgressGateBlocked(ctx context.Context) (bool, string) {
 	return w.deliveryEgressBlocked(ctx)
 }
@@ -2179,6 +2228,23 @@ func (w *Worker) DeliveryEgressGateBlocked(ctx context.Context) (bool, string) {
 func (w *Worker) deliveryEgressBlocked(ctx context.Context) (bool, string) {
 	if !w.cfg.DeliveryEgressGateEnabled {
 		return false, ""
+	}
+	if w.cfg.CampaignTransport == "kumomta" {
+		var count, blocked int
+		err := w.pool.QueryRow(ctx, `
+			SELECT count(*), count(*) FILTER (WHERE status = 'blocked')
+			FROM delivery_egress_targets
+			WHERE target IN ('gmail', 'yahoo', 'outlook', 'generic')
+			  AND checked_at >= now() - $1::interval
+		`, fmt.Sprintf("%f seconds", 3*defaultEgressInterval(w.cfg.DeliveryEgressCheckInterval).Seconds())).
+			Scan(&count, &blocked)
+		if err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				w.logger.Warn("read KumoMTA egress target health", "error", err)
+			}
+			return false, ""
+		}
+		return count == 4 && blocked == 4, "all recipient provider egress targets are blocked"
 	}
 	var status, detail, ipv4Status, ipv4Detail string
 	var checkedAt time.Time
@@ -2196,20 +2262,95 @@ func (w *Worker) deliveryEgressBlocked(ctx context.Context) (bool, string) {
 		w.logger.Warn("read delivery egress health", "error", err)
 		return false, ""
 	}
-	interval := w.cfg.DeliveryEgressCheckInterval
-	if interval <= 0 {
-		interval = 15 * time.Minute
-	}
-	if w.cfg.CampaignTransport == "kumomta" {
-		if ipv4CheckedAt == nil || time.Since(*ipv4CheckedAt) > 3*interval {
-			return false, ""
-		}
-		return egressStatusBlocks(w.cfg.CampaignTransport, status, ipv4Status), ipv4Detail
-	}
+	interval := defaultEgressInterval(w.cfg.DeliveryEgressCheckInterval)
 	if time.Since(checkedAt) > 3*interval {
 		return false, ""
 	}
 	return egressStatusBlocks(w.cfg.CampaignTransport, status, ipv4Status), detail
+}
+
+func (w *Worker) deliveryEgressBlockedForRecipient(ctx context.Context, email string) (bool, string) {
+	if !w.cfg.DeliveryEgressGateEnabled {
+		return false, ""
+	}
+	if w.cfg.CampaignTransport != "kumomta" {
+		return w.deliveryEgressBlocked(ctx)
+	}
+	target := egressTargetForEmail(email)
+	var status, detail string
+	var checkedAt time.Time
+	err := w.pool.QueryRow(ctx, `
+		SELECT status, COALESCE(detail, ''), checked_at
+		FROM delivery_egress_targets
+		WHERE target = $1::text
+	`, target).Scan(&status, &detail, &checkedAt)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			w.logger.Warn("read recipient-provider egress health", "target", target, "error", err)
+		}
+		return false, ""
+	}
+	if !egressTargetIsFreshAndBlocked(status, checkedAt, time.Now(), w.cfg.DeliveryEgressCheckInterval) {
+		return false, ""
+	}
+	return true, detail
+}
+
+func egressTargetForEmail(email string) string {
+	domain := strings.ToLower(strings.TrimSuffix(domainOf(email), "."))
+	switch {
+	case domainMatchesProvider(domain, "gmail.com", "googlemail.com"):
+		return "gmail"
+	case domainMatchesProvider(domain, "yahoo.com", "yahoo.co.uk", "yahoo.co.jp", "yahoo.fr", "yahoo.de",
+		"ymail.com", "rocketmail.com", "aol.com", "aim.com") ||
+		domainHasBrandPrefix(domain, "yahoo.", "ymail.", "rocketmail."):
+		return "yahoo"
+	case domainMatchesProvider(domain, "outlook.com", "outlook.co.uk", "outlook.fr",
+		"hotmail.com", "hotmail.co.uk", "hotmail.fr", "live.com", "live.co.uk", "msn.com") ||
+		domainHasBrandPrefix(domain, "outlook.", "hotmail.", "live."):
+		return "outlook"
+	default:
+		return "generic"
+	}
+}
+
+func domainHasBrandPrefix(domain string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(domain, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func domainMatchesProvider(domain string, suffixes ...string) bool {
+	for _, suffix := range suffixes {
+		if domain == suffix || strings.HasSuffix(domain, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func egressTargetIsFreshAndBlocked(status string, checkedAt, now time.Time, interval time.Duration) bool {
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	return status == "blocked" && now.Sub(checkedAt) <= 3*interval
+}
+
+func defaultEgressInterval(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 15 * time.Minute
+	}
+	return interval
+}
+
+func boolGauge(value bool) float64 {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 func egressStatusBlocks(campaignTransport, aggregateStatus, ipv4Status string) bool {

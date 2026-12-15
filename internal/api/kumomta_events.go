@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,14 +48,27 @@ func (h *DeliveryHandler) kumoEventsWebhook(w http.ResponseWriter, r *http.Reque
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "too_many_events", "A KumoMTA request may contain at most 1000 records.")
 		return
 	}
+	hasEvents := false
 	for _, record := range records {
-		if err := h.applyKumoLogRecord(r, record); err != nil {
-			h.logger.Error("apply KumoMTA delivery event",
-				"event_id", telemetryString(record, "id"),
-				"event_type", telemetryString(record, "type"),
-				"error", err,
+		if _, ok := mapKumoJourneyType(telemetryString(record, "type")); ok {
+			hasEvents = true
+			break
+		}
+	}
+	if hasEvents {
+		sum := sha256.Sum256(raw)
+		_, err := h.pool.Exec(r.Context(), `
+			INSERT INTO kumomta_webhook_batches (payload_hash, payload)
+			SELECT $1::text, $2::jsonb
+			WHERE NOT EXISTS (
+				SELECT 1
+				FROM kumomta_webhook_batches
+				WHERE payload_hash = $1::text
 			)
-			httpx.Error(w, http.StatusServiceUnavailable, "event_processing_failed", "KumoMTA events could not be processed; retry the signed request.")
+		`, hex.EncodeToString(sum[:]), string(raw))
+		if err != nil {
+			h.logger.Error("persist KumoMTA webhook batch", "error", err)
+			httpx.Error(w, http.StatusServiceUnavailable, "event_persistence_failed", "KumoMTA events could not be persisted; retry the signed request.")
 			return
 		}
 	}
@@ -111,7 +125,7 @@ func decodeKumoLogRecords(raw []byte) ([]map[string]json.RawMessage, error) {
 	return []map[string]json.RawMessage{object}, nil
 }
 
-func (h *DeliveryHandler) applyKumoLogRecord(r *http.Request, record map[string]json.RawMessage) error {
+func applyKumoLogRecord(ctx context.Context, tx pgx.Tx, record map[string]json.RawMessage) error {
 	eventType, ok := mapKumoJourneyType(telemetryString(record, "type"))
 	if !ok {
 		return nil
@@ -125,7 +139,7 @@ func (h *DeliveryHandler) applyKumoLogRecord(r *http.Request, record map[string]
 	if err != nil {
 		return err
 	}
-	match, err := h.resolveKumoEventMatch(r, metadata, kumoRecordRecipients(record))
+	match, err := resolveKumoEventMatch(ctx, tx, metadata, kumoRecordRecipients(record))
 	if err != nil {
 		return err
 	}
@@ -152,7 +166,7 @@ func (h *DeliveryHandler) applyKumoLogRecord(r *http.Request, record map[string]
 	if err != nil {
 		return fmt.Errorf("encode KumoMTA event metadata: %w", err)
 	}
-	_, err = deliveryjourney.NewStore(h.pool).Record(r.Context(), deliveryjourney.Event{
+	_, err = deliveryjourney.RecordTx(ctx, tx, deliveryjourney.Event{
 		OrganizationID: match.OrganizationID,
 		JobID:          match.JobID,
 		Type:           eventType,
@@ -248,8 +262,9 @@ func kumoCorrelationMetadata(record map[string]json.RawMessage) (map[string]stri
 	return result, nil
 }
 
-func (h *DeliveryHandler) resolveKumoEventMatch(
-	r *http.Request,
+func resolveKumoEventMatch(
+	ctx context.Context,
+	tx pgx.Tx,
 	metadata map[string]string,
 	recipients []string,
 ) (*kumoJourneyMatch, error) {
@@ -258,7 +273,7 @@ func (h *DeliveryHandler) resolveKumoEventMatch(
 		recipient = recipients[0]
 	}
 	var match kumoJourneyMatch
-	err := h.pool.QueryRow(r.Context(), `
+	err := tx.QueryRow(ctx, `
 		SELECT organization_id::text, delivery_job_id::text, recipient_id::text, email
 		FROM campaign_recipient_tracking
 		WHERE campaign_id = $1::uuid

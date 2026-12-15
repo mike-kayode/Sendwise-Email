@@ -133,6 +133,46 @@ func TestDeliveryEgressHealthPersistReadAndGateFlip(t *testing.T) {
 	}
 }
 
+func TestKumoEgressHealthReportsIndependentProviderTargets(t *testing.T) {
+	if integrationPool == nil {
+		t.Skip("TEST_DATABASE_URL is required for delivery egress integration")
+	}
+	ctx := context.Background()
+	server := newIntegrationServer(t)
+	server.cfg.CampaignTransport = "kumomta"
+	server.cfg.DeliveryEgressGateEnabled = true
+	now := time.Now().UTC()
+	for target, status := range map[string]string{
+		"gmail": "ok", "yahoo": "blocked", "outlook": "ok", "generic": "ok",
+	} {
+		_, err := integrationPool.Exec(ctx, `
+			INSERT INTO delivery_egress_targets
+				(target, status, checked_at, detail, checks, consecutive_failures)
+			VALUES ($1::text, $2::text, $3::timestamptz, $4::text, '[]'::jsonb, 2)
+			ON CONFLICT (target) DO UPDATE SET
+				status = EXCLUDED.status,
+				checked_at = EXCLUDED.checked_at,
+				detail = EXCLUDED.detail,
+				checks = EXCLUDED.checks,
+				consecutive_failures = EXCLUDED.consecutive_failures
+		`, target, status, now, target+" probe result")
+		if err != nil {
+			t.Fatalf("upsert %s egress target: %v", target, err)
+		}
+	}
+	health, err := server.loadDeliveryEgressHealth(ctx)
+	if err != nil {
+		t.Fatalf("load KumoMTA egress health: %v", err)
+	}
+	if health.Status != "degraded" || health.SendingPaused {
+		t.Fatalf("aggregate Kumo health = %q paused=%v; want degraded and not globally paused",
+			health.Status, health.SendingPaused)
+	}
+	if health.Targets["yahoo"].Status != "blocked" || health.Targets["gmail"].Status != "ok" {
+		t.Fatalf("provider target statuses = %#v; want Yahoo blocked while Gmail stays ok", health.Targets)
+	}
+}
+
 func TestDeliveryEgressHealthStaleReadingIsFailOpen(t *testing.T) {
 	if integrationPool == nil {
 		t.Skip("TEST_DATABASE_URL is required for delivery egress integration")
@@ -283,5 +323,64 @@ func TestDeliveryEgressProbeTracksAddressFamilies(t *testing.T) {
 	if status != "ok" || ipv4Status != "ok" || ipv6Status != "ok" || ipv4Failures != 0 || ipv6Failures != 0 {
 		t.Fatalf("recovered = status %q, IPv4 %q/%d, IPv6 %q/%d; want both ok",
 			status, ipv4Status, ipv4Failures, ipv6Status, ipv6Failures)
+	}
+}
+
+func TestKumoEgressProbePersistsIndependentProviderHealth(t *testing.T) {
+	if integrationPool == nil {
+		t.Skip("TEST_DATABASE_URL is required for delivery egress probe integration")
+	}
+	ctx := context.Background()
+	if _, err := integrationPool.Exec(ctx, `DELETE FROM delivery_egress_targets`); err != nil {
+		t.Fatalf("reset KumoMTA target health: %v", err)
+	}
+	cfg := config.Config{
+		CampaignTransport:          "kumomta",
+		DeliveryEgressCheckTimeout: 50 * time.Millisecond,
+		DeliveryEgressCheckHosts:   []string{"gmail:25", "yahoo:25", "outlook:25", "generic:25"},
+	}
+	checker := egressprobe.NewChecker(integrationPool, cfg, observability.NewLogger("test", "egress-probe"))
+	checker.SetDialFn(func(network, address string, timeout time.Duration) (net.Conn, error) {
+		if address != "gmail:25" {
+			return nil, context.DeadlineExceeded
+		}
+		client, server := net.Pipe()
+		_ = server.Close()
+		return client, nil
+	})
+	if checker.RunCheck(ctx) {
+		t.Fatal("one blocked-check cycle must not report every provider blocked")
+	}
+	if checker.RunCheck(ctx) {
+		t.Fatal("Yahoo/Outlook/generic failures must not mark healthy Gmail as globally blocked")
+	}
+	rows, err := integrationPool.Query(ctx, `
+		SELECT target, status, consecutive_failures
+		FROM delivery_egress_targets
+	`)
+	if err != nil {
+		t.Fatalf("read KumoMTA target statuses: %v", err)
+	}
+	defer rows.Close()
+	states := make(map[string]string, 4)
+	failures := make(map[string]int, 4)
+	for rows.Next() {
+		var target, status string
+		var count int
+		if err := rows.Scan(&target, &status, &count); err != nil {
+			t.Fatalf("scan KumoMTA target status: %v", err)
+		}
+		states[target], failures[target] = status, count
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate KumoMTA target statuses: %v", err)
+	}
+	if states["gmail"] != "ok" || failures["gmail"] != 0 {
+		t.Fatalf("Gmail health = %q with %d failures; want ok/0", states["gmail"], failures["gmail"])
+	}
+	for _, target := range []string{"yahoo", "outlook", "generic"} {
+		if states[target] != "blocked" || failures[target] != 2 {
+			t.Errorf("%s health = %q with %d failures; want blocked/2", target, states[target], failures[target])
+		}
 	}
 }

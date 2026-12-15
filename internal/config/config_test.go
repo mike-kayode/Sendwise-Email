@@ -53,6 +53,16 @@ func TestLoadDevelopmentDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadEgressProbeConfigDefaultsToFourProviderTargets(t *testing.T) {
+	cfg, err := loadEgressProbe(configLookup(nil))
+	if err != nil {
+		t.Fatalf("load egress probe defaults: %v", err)
+	}
+	if len(cfg.DeliveryEgressCheckHosts) != 4 {
+		t.Fatalf("egress probe hosts = %v; want Gmail, Yahoo, Outlook, and generic targets", cfg.DeliveryEgressCheckHosts)
+	}
+}
+
 func TestLoadKumoTransportConfiguration(t *testing.T) {
 	cfg, err := load(configLookup(map[string]string{
 		"CAMPAIGN_TRANSPORT":        "kumomta",

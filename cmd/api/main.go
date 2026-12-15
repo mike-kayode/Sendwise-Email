@@ -85,6 +85,9 @@ func main() {
 	campaignService := campaigns.NewService(pool, publisher, logger, cfg.MaxDeliveryAttempts, cfg.RequireVerifiedDomain)
 	apiKeyService := auth.NewAPIKeyService(pool, logger)
 	server := api.New(cfg, pool, tokens, campaignService, apiKeyService, bus, logger)
+	if cfg.CampaignTransport == "kumomta" {
+		go server.RunKumoWebhookProcessor(ctx)
+	}
 	if cfg.TransactionalSMTPEnabled {
 		go func() {
 			if err := transactional.NewSMTPSubmissionServer(cfg, pool).Run(ctx); err != nil {
