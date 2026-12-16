@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/time/rate"
 )
@@ -52,11 +53,41 @@ func reacquireKumoSubmission(existingHash, payloadHash, state string) (bool, err
 }
 
 type PostgresKumoSubmissionLedger struct {
-	pool *pgxpool.Pool
+	pool                 *pgxpool.Pool
+	dailyCap             int
+	globalMessagesPerMin int
 }
 
-func NewKumoSubmissionLedger(pool *pgxpool.Pool) *PostgresKumoSubmissionLedger {
-	return &PostgresKumoSubmissionLedger{pool: pool}
+type DailyVolumeLimitError struct {
+	RetryAfter time.Duration
+}
+
+func (e *DailyVolumeLimitError) Error() string {
+	return "KumoMTA daily volume cap reached"
+}
+
+func NewKumoSubmissionLedger(pool *pgxpool.Pool, dailyCap ...int) *PostgresKumoSubmissionLedger {
+	cap := 200
+	if len(dailyCap) > 0 && dailyCap[0] > 0 {
+		cap = dailyCap[0]
+	}
+	return NewKumoSubmissionLedgerWithLimits(pool, cap, 5)
+}
+
+type KumoGlobalRateLimitError struct {
+	RetryAfter time.Duration
+}
+
+func (e *KumoGlobalRateLimitError) Error() string {
+	return "KumoMTA global messages-per-minute limit reached"
+}
+
+func NewKumoSubmissionLedgerWithLimits(pool *pgxpool.Pool, dailyCap, globalMessagesPerMinute int) *PostgresKumoSubmissionLedger {
+	return &PostgresKumoSubmissionLedger{
+		pool:                 pool,
+		dailyCap:             dailyCap,
+		globalMessagesPerMin: globalMessagesPerMinute,
+	}
 }
 
 func (l *PostgresKumoSubmissionLedger) Reserve(ctx context.Context, jobID, payloadHash string) (bool, error) {
@@ -74,43 +105,210 @@ func (l *PostgresKumoSubmissionLedger) Reserve(ctx context.Context, jobID, paylo
 	if err != nil {
 		return false, fmt.Errorf("insert KumoMTA submission reservation: %w", err)
 	}
-	if tag.RowsAffected() == 1 {
-		if err := tx.Commit(ctx); err != nil {
-			return false, fmt.Errorf("commit KumoMTA submission reservation: %w", err)
+	if tag.RowsAffected() == 0 {
+		var existingHash, state string
+		if err := tx.QueryRow(ctx, `
+			SELECT payload_hash, state
+			FROM kumomta_submission_ledger
+			WHERE delivery_job_id = $1::uuid
+			FOR UPDATE
+		`, jobID).Scan(&existingHash, &state); err != nil {
+			return false, fmt.Errorf("read KumoMTA submission reservation: %w", err)
 		}
-		return true, nil
+		reacquire, err := reacquireKumoSubmission(existingHash, payloadHash, state)
+		if err != nil {
+			return false, err
+		}
+		if !reacquire {
+			if err := tx.Commit(ctx); err != nil {
+				return false, fmt.Errorf("commit KumoMTA submission lookup: %w", err)
+			}
+			return false, nil
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE kumomta_submission_ledger
+			SET payload_hash = $2::text, state = 'in_flight'::text, updated_at = now()
+			WHERE delivery_job_id = $1::uuid
+		`, jobID, payloadHash); err != nil {
+			return false, fmt.Errorf("reacquire KumoMTA submission: %w", err)
+		}
 	}
 
-	var existingHash, state string
-	if err := tx.QueryRow(ctx, `
-		SELECT payload_hash, state
-		FROM kumomta_submission_ledger
-		WHERE delivery_job_id = $1::uuid
-		FOR UPDATE
-	`, jobID).Scan(&existingHash, &state); err != nil {
-		return false, fmt.Errorf("read KumoMTA submission reservation: %w", err)
-	}
-	reacquire, err := reacquireKumoSubmission(existingHash, payloadHash, state)
-	if err != nil {
+	if err := l.reserveDailyVolume(ctx, tx, jobID); err != nil {
 		return false, err
 	}
-	if !reacquire {
-		if err := tx.Commit(ctx); err != nil {
-			return false, fmt.Errorf("commit KumoMTA submission lookup: %w", err)
-		}
-		return false, nil
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE kumomta_submission_ledger
-		SET payload_hash = $2::text, state = 'in_flight'::text, updated_at = now()
-		WHERE delivery_job_id = $1::uuid
-	`, jobID, payloadHash); err != nil {
-		return false, fmt.Errorf("reacquire KumoMTA submission: %w", err)
+	if err := l.reserveGlobalRate(ctx, tx); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("commit KumoMTA submission reacquisition: %w", err)
+		return false, fmt.Errorf("commit KumoMTA submission reservation: %w", err)
 	}
 	return true, nil
+}
+
+func (l *PostgresKumoSubmissionLedger) reserveGlobalRate(ctx context.Context, tx pgx.Tx) error {
+	if l.globalMessagesPerMin < 1 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO kumomta_global_rate_state (id, next_allowed_at)
+		VALUES (1::smallint, now())
+		ON CONFLICT (id) DO NOTHING
+	`); err != nil {
+		return fmt.Errorf("initialize KumoMTA global rate state: %w", err)
+	}
+	var waitSeconds float64
+	if err := tx.QueryRow(ctx, `
+		SELECT GREATEST(0, EXTRACT(EPOCH FROM next_allowed_at - now()))
+		FROM kumomta_global_rate_state
+		WHERE id = 1::smallint
+		FOR UPDATE
+	`).Scan(&waitSeconds); err != nil {
+		return fmt.Errorf("read KumoMTA global rate state: %w", err)
+	}
+	if wait := time.Duration(waitSeconds * float64(time.Second)); wait > 0 {
+		return &KumoGlobalRateLimitError{RetryAfter: wait}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE kumomta_global_rate_state
+		SET next_allowed_at = now() + ($1::double precision * interval '1 second')
+		WHERE id = 1::smallint
+	`, 60.0/float64(l.globalMessagesPerMin)); err != nil {
+		return fmt.Errorf("reserve KumoMTA global message-rate slot: %w", err)
+	}
+	return nil
+}
+
+func (l *PostgresKumoSubmissionLedger) reserveDailyVolume(ctx context.Context, tx pgx.Tx, jobID string) error {
+	if l.dailyCap < 1 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO kumomta_daily_volume (sending_date)
+		VALUES ((now() AT TIME ZONE 'UTC')::date)
+		ON CONFLICT (sending_date) DO NOTHING
+	`); err != nil {
+		return fmt.Errorf("initialize KumoMTA daily volume: %w", err)
+	}
+	var reservationState string
+	err := tx.QueryRow(ctx, `
+		SELECT state
+		FROM kumomta_daily_volume_reservations
+		WHERE delivery_job_id = $1::uuid
+		FOR UPDATE
+	`, jobID).Scan(&reservationState)
+	if err == nil && reservationState == "reserved" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("read KumoMTA daily reservation: %w", err)
+	}
+	reservationExists := err == nil
+	var sendingDate time.Time
+	err = tx.QueryRow(ctx, `
+		UPDATE kumomta_daily_volume
+		SET reserved = reserved + 1
+		WHERE sending_date = (now() AT TIME ZONE 'UTC')::date
+		  AND reserved + consumed < $1::integer
+		RETURNING sending_date::timestamptz
+	`, l.dailyCap).Scan(&sendingDate)
+	if errors.Is(err, pgx.ErrNoRows) {
+		var retryAfterSeconds float64
+		if err := tx.QueryRow(ctx, `
+			SELECT GREATEST(
+				1,
+				EXTRACT(EPOCH FROM (
+					((now() AT TIME ZONE 'UTC')::date + 1)::timestamp - (now() AT TIME ZONE 'UTC')
+				))
+			)
+		`).Scan(&retryAfterSeconds); err != nil {
+			return fmt.Errorf("calculate KumoMTA daily volume reset: %w", err)
+		}
+		retryAfter := time.Duration(retryAfterSeconds * float64(time.Second))
+		return &DailyVolumeLimitError{RetryAfter: retryAfter}
+	}
+	if err != nil {
+		return fmt.Errorf("reserve KumoMTA daily volume: %w", err)
+	}
+	if reservationExists {
+		_, err = tx.Exec(ctx, `
+			UPDATE kumomta_daily_volume_reservations
+			SET sending_date = (now() AT TIME ZONE 'UTC')::date, state = 'reserved', updated_at = now()
+			WHERE delivery_job_id = $1::uuid
+		`, jobID)
+	} else {
+		_, err = tx.Exec(ctx, `
+			INSERT INTO kumomta_daily_volume_reservations (delivery_job_id, sending_date, state)
+			VALUES ($1::uuid, (now() AT TIME ZONE 'UTC')::date, 'reserved')
+		`, jobID)
+	}
+	if err != nil {
+		return fmt.Errorf("persist KumoMTA daily reservation: %w", err)
+	}
+	return nil
+}
+
+func ConsumeKumoDailyReservation(ctx context.Context, tx pgx.Tx, jobID string) error {
+	// Ambiguous injection outcomes consume capacity conservatively.
+	_, err := tx.Exec(ctx, `
+		INSERT INTO kumomta_daily_volume (sending_date)
+		VALUES ((now() AT TIME ZONE 'UTC')::date)
+		ON CONFLICT (sending_date) DO NOTHING;
+	`)
+	if err != nil {
+		return fmt.Errorf("initialize accepted KumoMTA daily volume: %w", err)
+	}
+	_, err = tx.Exec(ctx, `
+		WITH changed AS (
+			UPDATE kumomta_daily_volume_reservations
+			SET state = 'consumed', updated_at = now()
+			WHERE delivery_job_id = $1::uuid AND state = 'reserved'
+			RETURNING sending_date
+		), inserted AS (
+			INSERT INTO kumomta_daily_volume_reservations (delivery_job_id, sending_date, state)
+			SELECT $1::uuid, (now() AT TIME ZONE 'UTC')::date, 'consumed'
+			WHERE NOT EXISTS (SELECT 1 FROM changed)
+			ON CONFLICT (delivery_job_id) DO NOTHING
+			RETURNING sending_date
+		), adjustments AS (
+			SELECT sending_date, -1 AS reserved_delta, 1 AS consumed_delta FROM changed
+			UNION ALL
+			SELECT sending_date, 0 AS reserved_delta, 1 AS consumed_delta FROM inserted
+		), totals AS (
+			SELECT sending_date, sum(reserved_delta)::integer AS reserved_delta,
+			       sum(consumed_delta)::integer AS consumed_delta
+			FROM adjustments
+			GROUP BY sending_date
+		)
+		UPDATE kumomta_daily_volume volume
+		SET reserved = GREATEST(0, volume.reserved + totals.reserved_delta),
+		    consumed = volume.consumed + totals.consumed_delta
+		FROM totals
+		WHERE volume.sending_date = totals.sending_date
+	`, jobID)
+	if err != nil {
+		return fmt.Errorf("consume KumoMTA daily volume reservation: %w", err)
+	}
+	return nil
+}
+
+func ReleaseKumoDailyReservation(ctx context.Context, tx pgx.Tx, jobID string) error {
+	_, err := tx.Exec(ctx, `
+		WITH changed AS (
+			UPDATE kumomta_daily_volume_reservations
+			SET state = 'released', updated_at = now()
+			WHERE delivery_job_id = $1::uuid AND state = 'reserved'
+			RETURNING sending_date
+		)
+		UPDATE kumomta_daily_volume volume
+		SET reserved = GREATEST(0, volume.reserved - 1)
+		FROM changed
+		WHERE volume.sending_date = changed.sending_date
+	`, jobID)
+	if err != nil {
+		return fmt.Errorf("release KumoMTA daily volume reservation: %w", err)
+	}
+	return nil
 }
 
 func (l *PostgresKumoSubmissionLedger) State(ctx context.Context, jobID string) (string, error) {
@@ -156,6 +354,15 @@ func NewKumoTransportWithRateAndLogger(
 	ledger KumoSubmissionLedger,
 	logger *slog.Logger,
 ) *KumoTransport {
+	return NewKumoTransportWithGlobalCap(endpoint, token, maxConcurrency, injectRate, 0, ledger, logger)
+}
+
+func NewKumoTransportWithGlobalCap(
+	endpoint, token string,
+	maxConcurrency, injectRate, globalMessagesPerMinute int,
+	ledger KumoSubmissionLedger,
+	logger *slog.Logger,
+) *KumoTransport {
 	if maxConcurrency < 1 {
 		maxConcurrency = 1
 	}
@@ -164,6 +371,13 @@ func NewKumoTransportWithRateAndLogger(
 	}
 	if logger == nil {
 		logger = slog.Default()
+	}
+	effectiveRate := rate.Limit(injectRate)
+	if globalMessagesPerMinute > 0 {
+		globalRate := rate.Limit(float64(globalMessagesPerMinute) / 60)
+		if globalRate < effectiveRate {
+			effectiveRate = globalRate
+		}
 	}
 	return &KumoTransport{
 		endpoint: endpoint,
@@ -176,7 +390,7 @@ func NewKumoTransportWithRateAndLogger(
 		},
 		ledger:   ledger,
 		slots:    make(chan struct{}, maxConcurrency),
-		injector: rate.NewLimiter(rate.Limit(injectRate), 1),
+		injector: rate.NewLimiter(effectiveRate, 1),
 		logger:   logger,
 	}
 }
@@ -196,7 +410,21 @@ func NewKumoTransportWithCAAndLoggerAndRate(
 	caFile string,
 	logger *slog.Logger,
 ) (*KumoTransport, error) {
-	transport := NewKumoTransportWithRateAndLogger(endpoint, token, maxConcurrency, injectRate, ledger, logger)
+	return NewKumoTransportWithCAAndLoggerAndGlobalCap(
+		endpoint, token, maxConcurrency, injectRate, 0, ledger, caFile, logger,
+	)
+}
+
+func NewKumoTransportWithCAAndLoggerAndGlobalCap(
+	endpoint, token string,
+	maxConcurrency, injectRate, globalMessagesPerMinute int,
+	ledger KumoSubmissionLedger,
+	caFile string,
+	logger *slog.Logger,
+) (*KumoTransport, error) {
+	transport := NewKumoTransportWithGlobalCap(
+		endpoint, token, maxConcurrency, injectRate, globalMessagesPerMinute, ledger, logger,
+	)
 	if strings.TrimSpace(caFile) == "" {
 		return transport, nil
 	}
@@ -238,9 +466,9 @@ type kumoInjectResponse struct {
 }
 
 type kumoAdminBounceRequest struct {
-	Campaign       string `json:"campaign"`
-	Duration       string `json:"duration"`
-	Reason         string `json:"reason"`
+	Campaign        string `json:"campaign"`
+	Duration        string `json:"duration"`
+	Reason          string `json:"reason"`
 	SuppressLogging bool   `json:"suppress_logging"`
 }
 
@@ -351,6 +579,14 @@ func (t *KumoTransport) Send(ctx context.Context, message Message) (*Result, err
 	}
 	reserved, err := t.ledger.Reserve(ctx, message.DeliveryJobID, hex.EncodeToString(hash[:]))
 	if err != nil {
+		var capErr *DailyVolumeLimitError
+		if errors.As(err, &capErr) {
+			return nil, capErr
+		}
+		var rateErr *KumoGlobalRateLimitError
+		if errors.As(err, &rateErr) {
+			return nil, rateErr
+		}
 		return nil, infrastructureError(err)
 	}
 	if !reserved {

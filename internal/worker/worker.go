@@ -152,6 +152,9 @@ func (w *Worker) deferInfrastructureFailure(ctx context.Context, row *jobRow, se
 		`, row.ID); err != nil {
 			return fmt.Errorf("release KumoMTA submission after infrastructure failure: %w", err)
 		}
+		if err := delivery.ConsumeKumoDailyReservation(ctx, tx, row.ID); err != nil {
+			return err
+		}
 	}
 	if err := w.releaseCampaignQuotaTx(ctx, tx, row); err != nil {
 		return fmt.Errorf("release campaign quota after SMTP infrastructure failure: %w", err)
@@ -758,6 +761,22 @@ func (w *Worker) process(ctx context.Context, job campaigns.JobPayload) (time.Du
 		"campaign delivery attempt started", nil, &attemptNum, nil)
 	result, err := w.transport.Send(ctx, message)
 	if err != nil {
+		var dailyLimit *delivery.DailyVolumeLimitError
+		if errors.As(err, &dailyLimit) {
+			delay := dailyLimit.RetryAfter
+			if delay <= 0 {
+				delay = time.Hour
+			}
+			return 0, w.deferWithoutAge(ctx, row, delay, "KumoMTA daily volume cap reached")
+		}
+		var globalRateLimit *delivery.KumoGlobalRateLimitError
+		if errors.As(err, &globalRateLimit) {
+			delay := globalRateLimit.RetryAfter
+			if delay <= 0 {
+				delay = time.Second
+			}
+			return 0, w.deferWithoutAge(ctx, row, delay, "KumoMTA global message-rate limit reached")
+		}
 		if delivery.IsInfrastructureError(err) {
 			until, opened := w.smtpBreaker.Failure(time.Now())
 			if opened {
@@ -933,6 +952,9 @@ func (w *Worker) recordKumoSubmission(ctx context.Context, row *jobRow, transpor
 		return fmt.Errorf("lock KumoMTA accepted-submission rows: %w", err)
 	}
 	if jobStatus == "cancelled" {
+		if err := delivery.ConsumeKumoDailyReservation(ctx, tx, row.ID); err != nil {
+			return err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit cancelled KumoMTA submission: %w", err)
 		}
@@ -978,6 +1000,9 @@ func (w *Worker) recordKumoSubmission(ctx context.Context, row *jobRow, transpor
 	}
 	if err := w.recordSubmissionTrackingTx(ctx, tx, row, transportMessageID, true); err != nil {
 		return fmt.Errorf("record confirmed KumoMTA submission tracking: %w", err)
+	}
+	if err := delivery.ConsumeKumoDailyReservation(ctx, tx, row.ID); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit KumoMTA accepted-submission transaction: %w", err)
@@ -1143,6 +1168,9 @@ func (w *Worker) handleSendFailure(ctx context.Context, row *jobRow, sendErr err
 			WHERE delivery_job_id = $1::uuid AND state = 'in_flight'
 		`, row.ID); err != nil {
 			return 30 * time.Second, fmt.Errorf("mark KumoMTA submission retryable: %w", err)
+		}
+		if err := delivery.ConsumeKumoDailyReservation(ctx, tx, row.ID); err != nil {
+			return 30 * time.Second, err
 		}
 	}
 	if err := w.releaseCampaignQuotaTx(ctx, tx, row); err != nil {
@@ -1412,6 +1440,9 @@ func (w *Worker) deadLetterJob(ctx context.Context, row *jobRow, reason string, 
 			  AND state IN ('in_flight'::text, 'rejected'::text)
 		`, row.ID); err != nil {
 			return fmt.Errorf("reset KumoMTA ledger for manual retry: %w", err)
+		}
+		if err := delivery.ConsumeKumoDailyReservation(ctx, tx, row.ID); err != nil {
+			return err
 		}
 	}
 	if _, err := tx.Exec(ctx, `
@@ -2469,8 +2500,12 @@ func (w *Worker) refreshKumoEgressTargetMetrics(ctx context.Context) {
 		observability.DeliveryEgressTargetBlocked.WithLabelValues(target).Set(0)
 		observability.DeliveryEgressTargetLastCheckTimestamp.WithLabelValues(target).Set(0)
 	}
+	expectedFamily := "ipv4"
+	if w.cfg.KumoPreferIPv6 && strings.TrimSpace(w.cfg.KumoEgressIPv6Source) != "" {
+		expectedFamily = "ipv6"
+	}
 	rows, err := w.pool.Query(ctx, `
-		SELECT target, status, checked_at
+		SELECT target, status, checked_at, probe_family
 		FROM delivery_egress_targets
 		WHERE target IN ('gmail', 'yahoo', 'outlook', 'generic')
 	`)
@@ -2481,14 +2516,14 @@ func (w *Worker) refreshKumoEgressTargetMetrics(ctx context.Context) {
 	defer rows.Close()
 	blockedTargets := 0
 	for rows.Next() {
-		var target, status string
+		var target, status, probeFamily string
 		var checkedAt time.Time
-		if err := rows.Scan(&target, &status, &checkedAt); err != nil {
+		if err := rows.Scan(&target, &status, &checkedAt, &probeFamily); err != nil {
 			w.logger.Warn("scan KumoMTA egress target health for metrics", "error", err)
 			return
 		}
 		fresh := now.Sub(checkedAt) <= 3*interval
-		blocked := fresh && status == "blocked"
+		blocked := fresh && status == "blocked" && probeFamily == expectedFamily
 		if blocked {
 			blockedTargets++
 		}
@@ -2512,12 +2547,17 @@ func (w *Worker) deliveryEgressBlocked(ctx context.Context) (bool, string) {
 	}
 	if w.cfg.CampaignTransport == "kumomta" {
 		var count, blocked int
+		expectedFamily := "ipv4"
+		if w.cfg.KumoPreferIPv6 && strings.TrimSpace(w.cfg.KumoEgressIPv6Source) != "" {
+			expectedFamily = "ipv6"
+		}
 		err := w.pool.QueryRow(ctx, `
 			SELECT count(*), count(*) FILTER (WHERE status = 'blocked')
 			FROM delivery_egress_targets
 			WHERE target IN ('gmail', 'yahoo', 'outlook', 'generic')
 			  AND checked_at >= now() - $1::interval
-		`, fmt.Sprintf("%f seconds", 3*defaultEgressInterval(w.cfg.DeliveryEgressCheckInterval).Seconds())).
+			  AND probe_family = $2::text
+		`, fmt.Sprintf("%f seconds", 3*defaultEgressInterval(w.cfg.DeliveryEgressCheckInterval).Seconds()), expectedFamily).
 			Scan(&count, &blocked)
 		if err != nil {
 			if !errors.Is(err, pgx.ErrNoRows) {
@@ -2558,13 +2598,17 @@ func (w *Worker) deliveryEgressBlockedForRecipient(ctx context.Context, email st
 		return w.deliveryEgressBlocked(ctx)
 	}
 	target := egressTargetForEmail(email)
+	expectedFamily := "ipv4"
+	if w.cfg.KumoPreferIPv6 && strings.TrimSpace(w.cfg.KumoEgressIPv6Source) != "" {
+		expectedFamily = "ipv6"
+	}
 	var status, detail string
 	var checkedAt time.Time
 	err := w.pool.QueryRow(ctx, `
 		SELECT status, COALESCE(detail, ''), checked_at
 		FROM delivery_egress_targets
-		WHERE target = $1::text
-	`, target).Scan(&status, &detail, &checkedAt)
+		WHERE target = $1::text AND probe_family = $2::text
+	`, target, expectedFamily).Scan(&status, &detail, &checkedAt)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			w.logger.Warn("read recipient-provider egress health", "target", target, "error", err)

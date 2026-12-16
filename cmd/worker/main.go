@@ -96,12 +96,15 @@ func main() {
 	defer smtpPool.Close()
 	var transport delivery.Provider = smtpPool
 	if cfg.CampaignTransport == "kumomta" {
-		kumoTransport, err := delivery.NewKumoTransportWithCAAndLoggerAndRate(
+		kumoTransport, err := delivery.NewKumoTransportWithCAAndLoggerAndGlobalCap(
 			cfg.KumoInjectURL,
 			cfg.KumoInjectToken,
 			cfg.KumoMaxConcurrency,
 			cfg.KumoInjectRate,
-			delivery.NewKumoSubmissionLedger(pool),
+			cfg.KumoGlobalMessagesPerMinute,
+			delivery.NewKumoSubmissionLedgerWithLimits(
+				pool, cfg.KumoDailyVolumeCap, cfg.KumoGlobalMessagesPerMinute,
+			),
 			cfg.KumoInjectCAFile,
 			logger,
 		)

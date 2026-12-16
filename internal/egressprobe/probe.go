@@ -30,6 +30,7 @@ type ProbeTarget struct {
 
 type familyState struct {
 	Status              string
+	ProbeFamily         string
 	CheckedAt           *time.Time
 	LastOKAt            *time.Time
 	LastBlockedAt       *time.Time
@@ -198,6 +199,11 @@ func (c *Checker) RunCheck(ctx context.Context) bool {
 
 func (c *Checker) runKumoTargetChecks(ctx context.Context, now time.Time, timeout time.Duration) bool {
 	targets := kumoProbeTargets(c.cfg.DeliveryEgressCheckHosts)
+	family := kumoProbeFamily(c.cfg)
+	network := "tcp4"
+	if family == "ipv6" {
+		network = "tcp6"
+	}
 	blockedCount := 0
 	states := make(map[string]familyState, len(targets))
 	for _, target := range targets {
@@ -207,8 +213,12 @@ func (c *Checker) runKumoTargetChecks(ctx context.Context, now time.Time, timeou
 				"target", target.Name, "error", err)
 			previous = familyState{Status: "unknown"}
 		}
-		checks, reachable := c.probeFamily("ipv4", "tcp4", []string{target.Host}, timeout)
+		if previous.ProbeFamily != family {
+			previous = familyState{Status: "unknown", ProbeFamily: family}
+		}
+		checks, reachable := c.probeFamily(family, network, []string{target.Host}, timeout)
 		next := nextFamilyState(previous, checks, reachable, now, target.Name)
+		next.ProbeFamily = family
 		checksJSON, err := json.Marshal(checks)
 		if err != nil {
 			c.logger.Warn("marshal KumoMTA egress target checks",
@@ -226,6 +236,7 @@ func (c *Checker) runKumoTargetChecks(ctx context.Context, now time.Time, timeou
 		}
 		c.logger.Info("KumoMTA delivery egress target checked",
 			"target", target.Name,
+			"probe_family", family,
 			"status", next.Status,
 			"probe_host", target.Host,
 			"probe_failed", !reachable,
@@ -355,12 +366,12 @@ func (c *Checker) loadTargetState(ctx context.Context, target string) (familySta
 	var checks []byte
 	err := c.pool.QueryRow(ctx, `
 		SELECT status, checked_at, last_ok_at, last_blocked_at, detail,
-		       checks, consecutive_failures
+		       checks, consecutive_failures, probe_family
 		FROM delivery_egress_targets
 		WHERE target = $1::text
 	`, target).Scan(
 		&state.Status, &state.CheckedAt, &state.LastOKAt, &state.LastBlockedAt,
-		&state.Detail, &checks, &state.ConsecutiveFailures,
+		&state.Detail, &checks, &state.ConsecutiveFailures, &state.ProbeFamily,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return familyState{Status: "unknown"}, nil
@@ -378,10 +389,10 @@ func (c *Checker) storeTargetState(ctx context.Context, target string, state fam
 	_, err := c.pool.Exec(ctx, `
 		INSERT INTO delivery_egress_targets (
 			target, status, checked_at, last_ok_at, last_blocked_at, detail,
-			checks, consecutive_failures, updated_at
+			checks, consecutive_failures, updated_at, probe_family
 		)
 		VALUES ($1::text, $2::text, $3::timestamptz, $4::timestamptz,
-		        $5::timestamptz, $6::text, $7::jsonb, $8::integer, $3::timestamptz)
+		        $5::timestamptz, $6::text, $7::jsonb, $8::integer, $3::timestamptz, $9::text)
 		ON CONFLICT (target) DO UPDATE SET
 			status = EXCLUDED.status,
 			checked_at = EXCLUDED.checked_at,
@@ -390,10 +401,18 @@ func (c *Checker) storeTargetState(ctx context.Context, target string, state fam
 			detail = EXCLUDED.detail,
 			checks = EXCLUDED.checks,
 			consecutive_failures = EXCLUDED.consecutive_failures,
-			updated_at = EXCLUDED.updated_at
+			updated_at = EXCLUDED.updated_at,
+			probe_family = EXCLUDED.probe_family
 	`, target, state.Status, state.CheckedAt, nullableTime(state.LastOKAt),
-		nullableTime(state.LastBlockedAt), state.Detail, checks, state.ConsecutiveFailures)
+		nullableTime(state.LastBlockedAt), state.Detail, checks, state.ConsecutiveFailures, state.ProbeFamily)
 	return err
+}
+
+func kumoProbeFamily(cfg config.Config) string {
+	if cfg.KumoPreferIPv6 && strings.TrimSpace(cfg.KumoEgressIPv6Source) != "" {
+		return "ipv6"
+	}
+	return "ipv4"
 }
 
 func probeIntervalElapsed(lastCheckedAt *time.Time, now time.Time, interval time.Duration) bool {

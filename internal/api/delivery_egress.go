@@ -11,19 +11,21 @@ import (
 )
 
 type egressHealthResponse struct {
-	Status        string                          `json:"status"`
-	CheckedAt     *time.Time                      `json:"checked_at,omitempty"`
-	LastOKAt      *time.Time                      `json:"last_ok_at,omitempty"`
-	LastBlockedAt *time.Time                      `json:"last_blocked_at,omitempty"`
-	Detail        string                          `json:"detail,omitempty"`
-	Checks        json.RawMessage                 `json:"checks,omitempty"`
-	Families      map[string]egressFamilyResponse `json:"families"`
-	Targets       map[string]egressTargetResponse `json:"targets,omitempty"`
-	GateEnabled   bool                            `json:"gate_enabled"`
-	SendingPaused bool                            `json:"sending_paused"`
+	Status          string                          `json:"status"`
+	CheckedAt       *time.Time                      `json:"checked_at,omitempty"`
+	LastOKAt        *time.Time                      `json:"last_ok_at,omitempty"`
+	LastBlockedAt   *time.Time                      `json:"last_blocked_at,omitempty"`
+	Detail          string                          `json:"detail,omitempty"`
+	Checks          json.RawMessage                 `json:"checks,omitempty"`
+	Families        map[string]egressFamilyResponse `json:"families"`
+	Targets         map[string]egressTargetResponse `json:"targets,omitempty"`
+	PreferredFamily string                          `json:"preferred_family,omitempty"`
+	GateEnabled     bool                            `json:"gate_enabled"`
+	SendingPaused   bool                            `json:"sending_paused"`
 }
 
 type egressTargetResponse struct {
+	ProbeFamily   string          `json:"probe_family"`
 	Status        string          `json:"status"`
 	CheckedAt     *time.Time      `json:"checked_at,omitempty"`
 	LastOKAt      *time.Time      `json:"last_ok_at,omitempty"`
@@ -54,6 +56,12 @@ func (s *Server) getDeliveryEgressHealth(w http.ResponseWriter, r *http.Request)
 func (s *Server) loadDeliveryEgressHealth(ctx context.Context) (*egressHealthResponse, error) {
 	var resp egressHealthResponse
 	resp.GateEnabled = s.cfg.DeliveryEgressGateEnabled
+	if s.cfg.CampaignTransport == "kumomta" {
+		resp.PreferredFamily = "ipv4"
+		if s.cfg.KumoPreferIPv6 && s.cfg.KumoEgressIPv6Source != "" {
+			resp.PreferredFamily = "ipv6"
+		}
+	}
 	var checks, ipv4Checks, ipv6Checks []byte
 	var ipv4, ipv6 egressFamilyResponse
 	err := s.pool.QueryRow(ctx, `
@@ -125,7 +133,21 @@ func (s *Server) loadDeliveryEgressHealth(ctx context.Context) (*egressHealthRes
 		}
 		resp.Targets = targets
 		resp.Status = aggregateTargetEgressStatus(targets)
-		resp.Detail = "KumoMTA gate applies independently to each recipient provider."
+		resp.Detail = "KumoMTA prefers " + resp.PreferredFamily + " egress when the MX supports it; the gate applies independently to each recipient provider."
+		unpreferredFamily := "ipv6"
+		if resp.PreferredFamily == "ipv6" {
+			unpreferredFamily = "ipv4"
+		}
+		resp.Families = map[string]egressFamilyResponse{
+			unpreferredFamily: {
+				Status: "unknown",
+				Detail: "Not the configured KumoMTA probe family.",
+			},
+			resp.PreferredFamily: {
+				Status: resp.Status,
+				Detail: "Aggregate provider health for the configured KumoMTA probe family.",
+			},
+		}
 		resp.SendingPaused = s.cfg.DeliveryEgressGateEnabled && resp.Status == "blocked"
 		return &resp, nil
 	}
@@ -143,7 +165,7 @@ func (s *Server) loadDeliveryEgressHealth(ctx context.Context) (*egressHealthRes
 func (s *Server) loadDeliveryEgressTargets(ctx context.Context, staleAfter time.Duration) (map[string]egressTargetResponse, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT target, status, checked_at, last_ok_at, last_blocked_at,
-		       COALESCE(detail, ''), COALESCE(checks, '[]'::jsonb)
+		       COALESCE(detail, ''), COALESCE(checks, '[]'::jsonb), probe_family
 		FROM delivery_egress_targets
 	`)
 	if err != nil {
@@ -157,7 +179,7 @@ func (s *Server) loadDeliveryEgressTargets(ctx context.Context, staleAfter time.
 		var checks []byte
 		if err := rows.Scan(
 			&target, &item.Status, &item.CheckedAt, &item.LastOKAt, &item.LastBlockedAt,
-			&item.Detail, &checks,
+			&item.Detail, &checks, &item.ProbeFamily,
 		); err != nil {
 			return nil, err
 		}
@@ -165,9 +187,13 @@ func (s *Server) loadDeliveryEgressTargets(ctx context.Context, staleAfter time.
 			checks = []byte("[]")
 		}
 		item.Checks = json.RawMessage(checks)
-		if item.CheckedAt == nil || time.Since(*item.CheckedAt) > staleAfter {
+		expectedFamily := "ipv4"
+		if s.cfg.KumoPreferIPv6 && s.cfg.KumoEgressIPv6Source != "" {
+			expectedFamily = "ipv6"
+		}
+		if item.CheckedAt == nil || time.Since(*item.CheckedAt) > staleAfter || item.ProbeFamily != expectedFamily {
 			item.Status = "unknown"
-			item.Detail = "Egress probe not reporting; last reading is stale."
+			item.Detail = "Egress probe has no fresh reading for the configured address family."
 		}
 		targets[target] = item
 	}

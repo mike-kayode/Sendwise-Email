@@ -171,6 +171,11 @@ func TestKumoEgressHealthReportsIndependentProviderTargets(t *testing.T) {
 	if health.Targets["yahoo"].Status != "blocked" || health.Targets["gmail"].Status != "ok" {
 		t.Fatalf("provider target statuses = %#v; want Yahoo blocked while Gmail stays ok", health.Targets)
 	}
+	if health.PreferredFamily != "ipv4" || health.Families["ipv4"].Status != "degraded" ||
+		health.Families["ipv6"].Status != "unknown" {
+		t.Fatalf("Kumo family summary = preferred %q, IPv4 %q, IPv6 %q",
+			health.PreferredFamily, health.Families["ipv4"].Status, health.Families["ipv6"].Status)
+	}
 }
 
 func TestDeliveryEgressHealthStaleReadingIsFailOpen(t *testing.T) {

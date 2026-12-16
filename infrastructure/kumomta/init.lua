@@ -29,6 +29,13 @@ local inject_token = read_secret('/run/secrets/kumomta_inject_token')
 local webhook_secret = read_secret('/run/secrets/kumomta_webhook_secret')
 local ipv4_source = required_env('KUMOMTA_EGRESS_IPV4_SOURCE')
 local ipv6_source = os.getenv('KUMOMTA_EGRESS_IPV6_SOURCE') or ''
+local prefer_ipv6 = os.getenv('KUMOMTA_PREFER_IPV6') == 'true'
+local global_messages_per_minute = tonumber(os.getenv('KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE') or '5')
+if not global_messages_per_minute or global_messages_per_minute < 1 or global_messages_per_minute % 1 ~= 0 then
+  error('KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE must be a positive integer')
+end
+global_messages_per_minute = math.floor(global_messages_per_minute)
+local global_message_rate = tostring(global_messages_per_minute) .. '/min'
 local webhook_url = required_env('KUMOMTA_WEBHOOK_URL')
 local dkim_config = required_env('KUMOMTA_DKIM_CONFIG')
 local tls_certificate = required_env('KUMOMTA_INJECT_TLS_CERT_FILE')
@@ -236,7 +243,9 @@ kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
     target_domain = domain
   end
   local pool
-  if recipient_has_ip_family_mx(target_domain, 'ipv4') then
+  if prefer_ipv6 and ipv6_source ~= '' and recipient_has_ip_family_mx(target_domain, 'ipv6') then
+    pool = 'kumomta_ipv6_pool'
+  elseif recipient_has_ip_family_mx(target_domain, 'ipv4') then
     pool = 'kumomta_ipv4_pool'
   elseif ipv6_source ~= '' and recipient_has_ip_family_mx(target_domain, 'ipv6') then
     pool = 'kumomta_ipv6_pool'
@@ -254,11 +263,9 @@ kumo.on('get_egress_path_config', function(domain, egress_source, site_name)
   local params = get_shaping_config(domain, egress_source, site_name, true)
   params.ip_lookup_strategy =
     egress_source == 'kumomta_ipv6' and 'Ipv6Only' or 'Ipv4Only'
-  -- This caps simultaneous connections across all destination sites. Kumo's
-  -- max_connection_rate remains scoped to each source/destination site pair.
-  -- https://docs.kumomta.com/reference/kumo/make_egress_path/additional_connection_limits/
-  params.additional_connection_limits = params.additional_connection_limits or {}
-  params.additional_connection_limits['sendwise-global-connections'] = 2
+  -- The worker also enforces this limit with a shared PostgreSQL reservation,
+  -- so the host-wide cap applies across destination sites and worker replicas.
+  params.max_message_rate = global_message_rate
   return kumo.make_egress_path(params)
 end)
 

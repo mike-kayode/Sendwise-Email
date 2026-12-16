@@ -162,6 +162,15 @@ func TestKumoTransportInjectsPerRecipientEnvelopeAndMetadata(t *testing.T) {
 	}
 }
 
+func TestKumoTransportGlobalMessagesPerMinuteCapsInjectorRate(t *testing.T) {
+	transport := NewKumoTransportWithGlobalCap(
+		"", "", 2, 3, 5, newMemoryKumoLedger(), slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if got, want := float64(transport.injector.Limit()), float64(5)/60; got != want {
+		t.Fatalf("global injector rate = %v; want %v messages/second", got, want)
+	}
+}
+
 func TestKumoTransportEnforcesConfiguredInjectionRate(t *testing.T) {
 	requestTimes := make(chan time.Time, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

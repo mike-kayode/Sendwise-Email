@@ -43,6 +43,9 @@ type Config struct {
 	KumoDKIMConfigFile                 string
 	KumoMaxConcurrency                 int
 	KumoInjectRate                     int
+	KumoGlobalMessagesPerMinute        int
+	KumoDailyVolumeCap                 int
+	KumoPreferIPv6                     bool
 	KumoInflightTimeout                time.Duration
 	BounceDomain                       string
 	StalwartManagementURL              string
@@ -139,6 +142,10 @@ func loadEgressProbe(lookup func(string) string) (Config, error) {
 	if transport != "stalwart" && transport != "kumomta" {
 		return Config{}, fmt.Errorf("CAMPAIGN_TRANSPORT must be stalwart or kumomta")
 	}
+	preferIPv6, err := getenvBool(lookup, "KUMOMTA_PREFER_IPV6", true)
+	if err != nil {
+		return Config{}, err
+	}
 	hosts := splitCSV(getenv(lookup, "DELIVERY_EGRESS_CHECK_HOSTS",
 		"gmail-smtp-in.l.google.com:25,mta5.am0.yahoodns.net:25,outlook-com.olc.protection.outlook.com:25,mail.protonmail.ch:25"))
 
@@ -152,6 +159,7 @@ func loadEgressProbe(lookup func(string) string) (Config, error) {
 		DeliveryEgressGateEnabled:   gateEnabled,
 		KumoEgressIPv4Source:        strings.TrimSpace(getenv(lookup, "KUMOMTA_EGRESS_IPV4_SOURCE", "")),
 		KumoEgressIPv6Source:        strings.TrimSpace(getenv(lookup, "KUMOMTA_EGRESS_IPV6_SOURCE", "")),
+		KumoPreferIPv6:              preferIPv6,
 	}, nil
 }
 
@@ -339,6 +347,18 @@ func load(lookup func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	kumoGlobalMessagesPerMinute, err := getenvInt(lookup, "KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	kumoDailyVolumeCap, err := getenvInt(lookup, "KUMOMTA_DAILY_VOLUME_CAP", 200)
+	if err != nil {
+		return Config{}, err
+	}
+	kumoPreferIPv6, err := getenvBool(lookup, "KUMOMTA_PREFER_IPV6", true)
+	if err != nil {
+		return Config{}, err
+	}
 
 	superAdminEmails := splitCSV(getenv(lookup, "SUPER_ADMIN_EMAILS", ""))
 	webhookSecret := getenv(lookup, "WEBHOOK_SECRET", "")
@@ -374,6 +394,9 @@ func load(lookup func(string) string) (Config, error) {
 		KumoDKIMConfigFile:                 strings.TrimSpace(getenv(lookup, "KUMOMTA_DKIM_CONFIG_FILE", "")),
 		KumoMaxConcurrency:                 kumoMaxConcurrency,
 		KumoInjectRate:                     kumoInjectRate,
+		KumoGlobalMessagesPerMinute:        kumoGlobalMessagesPerMinute,
+		KumoDailyVolumeCap:                 kumoDailyVolumeCap,
+		KumoPreferIPv6:                     kumoPreferIPv6,
 		KumoInflightTimeout:                kumoInflightTimeout,
 		BounceDomain:                       strings.ToLower(getenv(lookup, "BOUNCE_DOMAIN", "bounces.sendwise.test")),
 		StalwartManagementURL:              strings.TrimRight(getenv(lookup, "STALWART_MANAGEMENT_URL", "http://127.0.0.1:8081"), "/"),
@@ -465,6 +488,12 @@ func load(lookup func(string) string) (Config, error) {
 	}
 	if cfg.KumoInjectRate < 1 || cfg.KumoInjectRate > 100 {
 		return cfg, fmt.Errorf("KUMOMTA_INJECT_RATE must be between 1 and 100")
+	}
+	if cfg.KumoGlobalMessagesPerMinute < 1 || cfg.KumoGlobalMessagesPerMinute > 10000 {
+		return cfg, fmt.Errorf("KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE must be between 1 and 10000")
+	}
+	if cfg.KumoDailyVolumeCap < 1 || cfg.KumoDailyVolumeCap > 10000000 {
+		return cfg, fmt.Errorf("KUMOMTA_DAILY_VOLUME_CAP must be between 1 and 10000000")
 	}
 
 	if cfg.JWTSecret == "" {

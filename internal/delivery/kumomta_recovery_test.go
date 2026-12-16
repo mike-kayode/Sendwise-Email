@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -173,6 +174,143 @@ func TestRequeueStuckKumoSubmissionsPostgres(t *testing.T) {
 	}
 	assertRecoveryStates(t, ctx, pool, queued, "queued", "retryable")
 	assertRecoveryStates(t, ctx, pool, active, "processing", "in_flight")
+}
+
+func TestKumoDailyVolumeReservationsEnforceAndReleaseCapPostgres(t *testing.T) {
+	pool := testutil.NewPostgres(t)
+	ctx := context.Background()
+	var organizationID, campaignID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO organizations (name, slug)
+		VALUES ('Kumo daily volume test', 'kumo-volume-' || gen_random_uuid()::text)
+		RETURNING id
+	`).Scan(&organizationID); err != nil {
+		t.Fatalf("create organization: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO campaigns (organization_id, name, status)
+		VALUES ($1::uuid, 'Kumo daily volume test', 'sending')
+		RETURNING id
+	`, organizationID).Scan(&campaignID); err != nil {
+		t.Fatalf("create campaign: %v", err)
+	}
+	first := seedStuckKumoRecoveryJob(t, ctx, pool, organizationID, campaignID, "volume-first", "subscribed", false)
+	second := seedStuckKumoRecoveryJob(t, ctx, pool, organizationID, campaignID, "volume-second", "subscribed", false)
+	third := seedStuckKumoRecoveryJob(t, ctx, pool, organizationID, campaignID, "volume-third", "subscribed", false)
+	if _, err := pool.Exec(ctx, `
+		UPDATE kumomta_submission_ledger
+		SET state = 'retryable'
+		WHERE delivery_job_id::text = ANY($1::text[])
+	`, []string{first, second, third}); err != nil {
+		t.Fatalf("reset fixture ledger rows: %v", err)
+	}
+
+	ledger := NewKumoSubmissionLedgerWithLimits(pool, 1, 0)
+	if reserved, err := ledger.Reserve(ctx, first, "first-payload"); err != nil || !reserved {
+		t.Fatalf("reserve first daily slot = %t, %v", reserved, err)
+	}
+	if _, err := ledger.Reserve(ctx, second, "second-payload"); err == nil {
+		t.Fatal("second job passed a full daily cap")
+	} else {
+		var capErr *DailyVolumeLimitError
+		if !errors.As(err, &capErr) || capErr.RetryAfter <= 0 {
+			t.Fatalf("daily cap error = %T %v; want a retryable daily-cap error", err, err)
+		}
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin release reservation: %v", err)
+	}
+	if err := ReleaseKumoDailyReservation(ctx, tx, first); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("release first reservation: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE kumomta_submission_ledger SET state = 'retryable'
+		WHERE delivery_job_id = $1::uuid
+	`, first); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("make first ledger retryable: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit released slot: %v", err)
+	}
+	if reserved, err := ledger.Reserve(ctx, second, "second-payload"); err != nil || !reserved {
+		t.Fatalf("reserve slot after release = %t, %v", reserved, err)
+	}
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin accepted reservation: %v", err)
+	}
+	if err := ConsumeKumoDailyReservation(ctx, tx, second); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("mark reservation accepted: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit accepted reservation: %v", err)
+	}
+	if _, err := ledger.Reserve(ctx, third, "third-payload"); err == nil {
+		t.Fatal("third job passed the cap after one accepted submission")
+	} else {
+		var capErr *DailyVolumeLimitError
+		if !errors.As(err, &capErr) {
+			t.Fatalf("post-accept cap error = %T %v; want daily-cap error", err, err)
+		}
+	}
+	var consumed, reserved int
+	if err := pool.QueryRow(ctx, `
+		SELECT consumed, reserved FROM kumomta_daily_volume
+		WHERE sending_date = (now() AT TIME ZONE 'UTC')::date
+	`).Scan(&consumed, &reserved); err != nil {
+		t.Fatalf("read daily volume counters: %v", err)
+	}
+	if consumed != 1 || reserved != 0 {
+		t.Fatalf("daily volume counters = consumed %d/reserved %d; want 1/0", consumed, reserved)
+	}
+}
+
+func TestKumoGlobalMessageRateIsSharedAcrossReservationsPostgres(t *testing.T) {
+	pool := testutil.NewPostgres(t)
+	ctx := context.Background()
+	var organizationID, campaignID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO organizations (name, slug)
+		VALUES ('Kumo rate test', 'kumo-rate-' || gen_random_uuid()::text)
+		RETURNING id
+	`).Scan(&organizationID); err != nil {
+		t.Fatalf("create organization: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO campaigns (organization_id, name, status)
+		VALUES ($1::uuid, 'Kumo rate test', 'sending')
+		RETURNING id
+	`, organizationID).Scan(&campaignID); err != nil {
+		t.Fatalf("create campaign: %v", err)
+	}
+	first := seedStuckKumoRecoveryJob(t, ctx, pool, organizationID, campaignID, "rate-first", "subscribed", false)
+	second := seedStuckKumoRecoveryJob(t, ctx, pool, organizationID, campaignID, "rate-second", "subscribed", false)
+	if _, err := pool.Exec(ctx, `
+		UPDATE kumomta_submission_ledger SET state = 'retryable'
+		WHERE delivery_job_id::text = ANY($1::text[])
+	`, []string{first, second}); err != nil {
+		t.Fatalf("reset fixture ledger rows: %v", err)
+	}
+	ledger := NewKumoSubmissionLedgerWithLimits(pool, 10, 1)
+	if reserved, err := ledger.Reserve(ctx, first, "first-payload"); err != nil || !reserved {
+		t.Fatalf("reserve first rate slot = %t, %v", reserved, err)
+	}
+	if reserved, err := ledger.Reserve(ctx, first, "first-payload"); err != nil || reserved {
+		t.Fatalf("repeat first reservation = %t, %v; want idempotent no-op", reserved, err)
+	}
+	if _, err := ledger.Reserve(ctx, second, "second-payload"); err == nil {
+		t.Fatal("second worker reservation passed the global message-rate limit")
+	} else {
+		var rateErr *KumoGlobalRateLimitError
+		if !errors.As(err, &rateErr) || rateErr.RetryAfter <= 0 {
+			t.Fatalf("global rate error = %T %v; want a retryable global-rate error", err, err)
+		}
+	}
 }
 
 func seedStuckKumoRecoveryJob(

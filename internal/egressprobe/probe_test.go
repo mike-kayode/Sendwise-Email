@@ -68,6 +68,43 @@ func TestKumoProbeTargetsRetainGenericDefaultForLegacyThreeHostConfig(t *testing
 	}
 }
 
+func TestKumoProbeFamilyMatchesConfiguredEgressPath(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  config.Config
+		want string
+	}{
+		{
+			name: "IPv6 preferred with source",
+			cfg: config.Config{
+				KumoPreferIPv6:       true,
+				KumoEgressIPv6Source: "2001:db8::1",
+			},
+			want: "ipv6",
+		},
+		{
+			name: "IPv6 preference without source falls back",
+			cfg:  config.Config{KumoPreferIPv6: true},
+			want: "ipv4",
+		},
+		{
+			name: "preference disabled",
+			cfg: config.Config{
+				KumoPreferIPv6:       false,
+				KumoEgressIPv6Source: "2001:db8::1",
+			},
+			want: "ipv4",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := kumoProbeFamily(tt.cfg); got != tt.want {
+				t.Fatalf("probe family = %q; want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestKumoProbeTargetsRecognizeExistingHostOrder(t *testing.T) {
 	targets := kumoProbeTargets([]string{
 		"gmail-smtp-in.l.google.com:25",

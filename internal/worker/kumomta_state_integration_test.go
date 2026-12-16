@@ -216,6 +216,41 @@ type kumoStateFixture struct {
 	recipientID    string
 }
 
+func TestKumoProviderGateRequiresConfiguredAddressFamilyPostgres(t *testing.T) {
+	pool := testutil.NewPostgres(t)
+	ctx := context.Background()
+	worker := &Worker{
+		cfg: config.Config{
+			CampaignTransport:           "kumomta",
+			KumoPreferIPv6:              true,
+			KumoEgressIPv6Source:        "2001:db8::1",
+			DeliveryEgressGateEnabled:   true,
+			DeliveryEgressCheckInterval: 15 * time.Minute,
+		},
+		pool:   pool,
+		logger: slog.Default(),
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO delivery_egress_targets (target, status, checked_at, detail, probe_family)
+		VALUES ('gmail', 'blocked', now(), 'IPv4 failure', 'ipv4')
+	`); err != nil {
+		t.Fatalf("seed stale-family provider status: %v", err)
+	}
+	if blocked, _ := worker.deliveryEgressBlockedForRecipient(ctx, "member@gmail.com"); blocked {
+		t.Fatal("IPv4 block incorrectly blocked a preferred IPv6 route")
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE delivery_egress_targets
+		SET probe_family = 'ipv6', detail = 'IPv6 failure'
+		WHERE target = 'gmail'
+	`); err != nil {
+		t.Fatalf("set configured-family provider status: %v", err)
+	}
+	if blocked, _ := worker.deliveryEgressBlockedForRecipient(ctx, "member@gmail.com"); !blocked {
+		t.Fatal("fresh IPv6 block did not block the preferred IPv6 route")
+	}
+}
+
 func seedKumoStateJob(t *testing.T, ctx context.Context, pool *pgxpool.Pool, marker string) kumoStateFixture {
 	t.Helper()
 	fixture := kumoStateFixture{email: marker + "@example.test"}

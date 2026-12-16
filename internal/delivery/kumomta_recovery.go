@@ -224,6 +224,24 @@ func requeueStuckKumoSubmissions(
 			WHERE ledger.delivery_job_id = selected.id
 			  AND ledger.state = 'in_flight'
 			RETURNING ledger.delivery_job_id, ledger.recovery_due_at
+		), consumed_reservations AS (
+			UPDATE kumomta_daily_volume_reservations reservation
+			SET state = 'consumed', updated_at = now()
+			FROM reset_ledger
+			WHERE reservation.delivery_job_id = reset_ledger.delivery_job_id
+			  AND reservation.state = 'reserved'
+			RETURNING reservation.sending_date
+		), consumed_volume AS (
+			UPDATE kumomta_daily_volume volume
+			SET reserved = GREATEST(0, volume.reserved - counts.consumed_count),
+			    consumed = volume.consumed + counts.consumed_count
+			FROM (
+				SELECT sending_date, count(*)::integer AS consumed_count
+				FROM consumed_reservations
+				GROUP BY sending_date
+			) counts
+			WHERE volume.sending_date = counts.sending_date
+			RETURNING volume.sending_date
 		), requeued_jobs AS (
 		UPDATE delivery_jobs dj
 		SET status = 'queued',
@@ -236,6 +254,7 @@ func requeueStuckKumoSubmissions(
 		    updated_at = now()
 		FROM selected
 		JOIN reset_ledger ON reset_ledger.delivery_job_id = selected.id
+		CROSS JOIN (SELECT count(*) FROM consumed_volume) AS volume_consumption
 		WHERE dj.id = selected.id
 		RETURNING dj.id, dj.campaign_id, dj.organization_id
 		), reopened_campaigns AS (

@@ -48,6 +48,10 @@ func TestLoadDevelopmentDefaults(t *testing.T) {
 	if cfg.KumoInjectRate != 3 {
 		t.Fatalf("KumoInjectRate = %d, want 3", cfg.KumoInjectRate)
 	}
+	if cfg.KumoGlobalMessagesPerMinute != 5 || cfg.KumoDailyVolumeCap != 200 || !cfg.KumoPreferIPv6 {
+		t.Fatalf("unexpected KumoMTA safety defaults: rate=%d/day cap=%d/prefer IPv6=%t",
+			cfg.KumoGlobalMessagesPerMinute, cfg.KumoDailyVolumeCap, cfg.KumoPreferIPv6)
+	}
 	if cfg.DeliveryEgressCheckInterval != 15*time.Minute {
 		t.Fatalf("DeliveryEgressCheckInterval = %s, want 15m", cfg.DeliveryEgressCheckInterval)
 	}
@@ -65,12 +69,15 @@ func TestLoadEgressProbeConfigDefaultsToFourProviderTargets(t *testing.T) {
 
 func TestLoadKumoTransportConfiguration(t *testing.T) {
 	cfg, err := load(configLookup(map[string]string{
-		"CAMPAIGN_TRANSPORT":        "kumomta",
-		"KUMOMTA_INJECT_URL":        "http://host.docker.internal:8000/api/inject/v1",
-		"KUMOMTA_INJECT_TOKEN":      "injection-secret-with-at-least-32-characters",
-		"KUMOMTA_MAX_CONCURRENCY":   "6",
-		"KUMOMTA_INJECT_RATE":       "4",
-		"KUMOMTA_IN_FLIGHT_TIMEOUT": "45m",
+		"CAMPAIGN_TRANSPORT":                 "kumomta",
+		"KUMOMTA_INJECT_URL":                 "http://host.docker.internal:8000/api/inject/v1",
+		"KUMOMTA_INJECT_TOKEN":               "injection-secret-with-at-least-32-characters",
+		"KUMOMTA_MAX_CONCURRENCY":            "6",
+		"KUMOMTA_INJECT_RATE":                "4",
+		"KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE": "7",
+		"KUMOMTA_DAILY_VOLUME_CAP":           "250",
+		"KUMOMTA_PREFER_IPV6":                "false",
+		"KUMOMTA_IN_FLIGHT_TIMEOUT":          "45m",
 	}))
 	if err != nil {
 		t.Fatalf("load KumoMTA configuration: %v", err)
@@ -78,6 +85,10 @@ func TestLoadKumoTransportConfiguration(t *testing.T) {
 	if cfg.CampaignTransport != "kumomta" || cfg.KumoInjectToken != "injection-secret-with-at-least-32-characters" ||
 		cfg.KumoMaxConcurrency != 6 || cfg.KumoInjectRate != 4 {
 		t.Fatalf("KumoMTA configuration = %+v", cfg)
+	}
+	if cfg.KumoGlobalMessagesPerMinute != 7 || cfg.KumoDailyVolumeCap != 250 || cfg.KumoPreferIPv6 {
+		t.Fatalf("KumoMTA safety configuration = rate %d/day cap %d/prefer IPv6 %t",
+			cfg.KumoGlobalMessagesPerMinute, cfg.KumoDailyVolumeCap, cfg.KumoPreferIPv6)
 	}
 	if cfg.KumoInflightTimeout != 45*time.Minute {
 		t.Fatalf("KumoInflightTimeout = %s, want 45m", cfg.KumoInflightTimeout)

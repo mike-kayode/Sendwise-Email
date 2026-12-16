@@ -85,6 +85,8 @@ validate_positive_integer() {
 }
 for name in \
   KUMOMTA_MAX_CONCURRENCY \
+  KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE \
+  KUMOMTA_DAILY_VOLUME_CAP \
   TRANSACTIONAL_MAX_RETRY_HOURS \
   TRANSACTIONAL_REQUESTS_PER_SECOND \
   TRANSACTIONAL_DAILY_LIMIT \
@@ -96,6 +98,10 @@ for name in \
   TRANSACTIONAL_MINIMUM_SAMPLE_SIZE; do
   validate_positive_integer "$name"
 done
+case "${KUMOMTA_PREFER_IPV6:-true}" in
+  true|false) ;;
+  *) echo "KUMOMTA_PREFER_IPV6 must be true or false" >&2; exit 1 ;;
+esac
 campaign_transport="${CAMPAIGN_TRANSPORT:-stalwart}"
 if [ "$campaign_transport" = "kumomta" ]; then
   while IFS= read -r name; do
@@ -166,6 +172,16 @@ esac
 if [ -n "${KUMOMTA_MAX_CONCURRENCY:-}" ] &&
   { [ "$KUMOMTA_MAX_CONCURRENCY" -lt 1 ] || [ "$KUMOMTA_MAX_CONCURRENCY" -gt 100 ]; }; then
   echo "KUMOMTA_MAX_CONCURRENCY must be between 1 and 100" >&2
+  exit 1
+fi
+if [ -n "${KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE:-}" ] &&
+  { [ "$KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE" -lt 1 ] || [ "$KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE" -gt 10000 ]; }; then
+  echo "KUMOMTA_GLOBAL_MESSAGES_PER_MINUTE must be between 1 and 10000" >&2
+  exit 1
+fi
+if [ -n "${KUMOMTA_DAILY_VOLUME_CAP:-}" ] &&
+  { [ "$KUMOMTA_DAILY_VOLUME_CAP" -lt 1 ] || [ "$KUMOMTA_DAILY_VOLUME_CAP" -gt 10000000 ]; }; then
+  echo "KUMOMTA_DAILY_VOLUME_CAP must be between 1 and 10000000" >&2
   exit 1
 fi
 if [ -n "${TRANSACTIONAL_MAX_RETRY_HOURS:-}" ] &&

@@ -46,6 +46,7 @@ type EgressHealth = {
   detail?: string;
   gate_enabled?: boolean;
   sending_paused?: boolean;
+  preferred_family?: "ipv4" | "ipv6";
   checks?: Array<{ host: string; ok: boolean; detail?: string; latency_ms?: number }>;
   families?: Record<"ipv4" | "ipv6", {
     status: "ok" | "blocked" | "degraded" | "unknown";
@@ -176,6 +177,11 @@ export default function DashboardPage() {
             <p className="text-xs opacity-80">
               Last check: {data.egress_health.checked_at ? formatDateTime(data.egress_health.checked_at) : "never"}
             </p>
+            {data.egress_health.preferred_family ? (
+              <p className="text-xs opacity-80">
+                KumoMTA preferred family: {data.egress_health.preferred_family.toUpperCase()} (when the MX supports it)
+              </p>
+            ) : null}
           </div>
           <p className="mt-1 text-xs opacity-90">
             {data.egress_health.sending_paused
